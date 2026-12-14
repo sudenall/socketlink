@@ -227,12 +227,17 @@ class ChatClient:
 
         `to` is required: a file always goes to one user (PROTOCOL.md 5.4). Raises
         InvalidStateError if not CONNECTED and ValidationError if `to` is missing or
-        invalid, or the path is not a file / larger than MAX_FILE_SIZE. Both are raised
-        at once, before anything is sent. Progress and the result arrive as
-        FILE_PROGRESS and FILE_COMPLETED / FILE_FAILED (direction='upload').
+        invalid, the path is not a file / larger than MAX_FILE_SIZE, or the account's role
+        may not send files (a viewer). All are raised at once, before anything is sent.
+        Progress and the result arrive as FILE_PROGRESS and FILE_COMPLETED / FILE_FAILED
+        (direction='upload').
         """
         if self._state is not ConnectionState.CONNECTED:
             raise InvalidStateError(f"send_file() is not allowed in state {self._state.name}.")
+        if self._role is not None and not self._role.can_send:
+            # The server refuses it too (PERMISSION_DENIED), but a small file could be sent
+            # completely before that answer arrives and then look like a finished upload.
+            raise ValidationError(f"The role '{self._role.value}' may not send files.")
         if to is None or not re.fullmatch(USERNAME_PATTERN, to):
             raise ValidationError(f"A file needs one valid recipient, got {to!r}.")
         transport, client_id = self._transport, self._client_id

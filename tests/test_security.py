@@ -463,8 +463,27 @@ def test_viewer_client_gets_permission_denied(secure_env: SecureEnv, tmp_path: P
         assert error.data["code"] == ErrorCode.PERMISSION_DENIED.value
         upload = tmp_path / "notes.txt"
         upload.write_bytes(b"x" * 5000)
+        with pytest.raises(ValidationError, match="viewer"):  # refused before anything is sent
+            tina.send_file(str(upload), to="sude")
+    finally:
+        tina.disconnect()
+        sude.disconnect()
+
+
+def test_server_stops_an_upload_of_a_client_that_ignores_its_role(
+        secure_env: SecureEnv, tmp_path: Path) -> None:
+    """A modified client that pretends to be a user is still stopped by the server."""
+    sude, _ = make_client(secure_env, "sude", PASSWORDS["sude"])
+    tina, events = make_client(secure_env, "tina", PASSWORDS["tina"])
+    try:
+        wait_for_event(events, EventType.CONNECTED)
+        wait_for_event(events, EventType.USER_LIST_UPDATED,
+                       predicate=lambda e: "sude" in e.data["users"])
+        tina._role = Role.USER  # the client-side check is bypassed
+        upload = tmp_path / "big.bin"
+        upload.write_bytes(b"x" * (2 * 1024 * 1024))  # still running when the refusal arrives
         transfer_id = tina.send_file(str(upload), to="sude")
-        failed = wait_for_event(events, EventType.FILE_FAILED,
+        failed = wait_for_event(events, EventType.FILE_FAILED, timeout=20,
                                 predicate=lambda e: e.data["transfer_id"] == transfer_id)
         assert failed.data["reason"] == FileFailReason.PERMISSION_DENIED.value
     finally:
