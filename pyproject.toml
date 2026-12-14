@@ -3,7 +3,7 @@ name = "socketlink"
 version = "0.1.0"
 description = "COME413 Computer Networks course project: socket programming in Python"
 requires-python = ">=3.10"
-dependencies = []  # standard library only
+dependencies = ["cryptography>=42"]  # AES only; everything else is the standard library
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -23,6 +23,7 @@ class TransportStats:
     duplicates_received: int = 0
     # both modes
     checksum_errors: int = 0
+    security_errors: int = 0  # protected packets that failed the HMAC or replay check
     avg_rtt_ms: float = 0.0  # measured with PING/PONG (TCP) or data/ACK (UDP)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 

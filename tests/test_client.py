@@ -45,8 +45,15 @@ from socketlink.common.exceptions import (
     TransportTimeoutError,
     ValidationError,
 )
+from socketlink.common.security import (
+    SecureTransport,
+    SessionKeys,
+    derive_password_key,
+    new_nonce,
+    verify_proof,
+)
 from socketlink.common.transport import TcpListener, TcpTransport, Transport
-from tests.conftest import wait_for_event
+from tests.conftest import TEST_ITERATIONS, TEST_PASSWORD, wait_for_event
 
 pytestmark = pytest.mark.integration
 
@@ -77,9 +84,9 @@ def wait_until(condition: Callable[[], bool], timeout: float = EVENT_TIMEOUT) ->
 
 
 class FakeServer:
-    """Minimal server: answers HELLO, echoes CHAT, answers PING (unless silent) and
-    relays FILE_* like PROTOCOL.md 5.4 (FILE_START to `to`, adds "from"; FILE_CHUNK and
-    FILE_END follow the transfer_id recorded at FILE_START).
+    """Minimal server: logs in every user with TEST_PASSWORD (PROTOCOL.md 8.1), echoes CHAT,
+    answers PING (unless silent) and relays FILE_* like PROTOCOL.md 5.4 (FILE_START to `to`,
+    adds "from"; FILE_CHUNK and FILE_END follow the transfer_id recorded at FILE_START).
 
     `reject_code` makes it answer HELLO with ERROR; `answer_hello=False` makes it
     never answer; `silent=True` makes it ignore PINGs after the handshake.
@@ -108,6 +115,9 @@ class FakeServer:
         self._names: dict[Transport, str] = {}
         self._routes: dict[int, Transport] = {}        # transfer_id -> receiver
         self._chunks_seen: dict[int, int] = {}         # transfer_id -> chunks relayed
+        self._challenges: dict[Transport, tuple[str, bytes]] = {}  # (username, nonce)
+        self._secure: dict[Transport, SecureTransport] = {}  # raw -> after the login
+        self.salt = b"fake-salt-16byte"
 
     @property
     def port(self) -> int:
@@ -134,7 +144,12 @@ class FakeServer:
         with self._lock:
             connections = list(self.connections)
         for transport in connections:
-            transport.send(packet)
+            self._out(transport).send(packet)
+
+    def _out(self, transport: Transport) -> Transport:
+        """The transport to talk through: the secure one once the client has logged in."""
+        with self._lock:
+            return self._secure.get(transport, transport)
 
     def types_received(self) -> list[MessageType]:
         with self._lock:
@@ -156,7 +171,7 @@ class FakeServer:
     def _serve(self, transport: Transport) -> None:
         while not self._stop.is_set():
             try:
-                packet = transport.receive(timeout=0.1)
+                packet = self._out(transport).receive(timeout=0.1)
             except TransportTimeoutError:
                 continue
             except Exception:  # the fake server just stops serving this client
@@ -176,23 +191,39 @@ class FakeServer:
                 transport.send(p.make_error(self.reject_code, "rejected by fake server"))
                 transport.close()
                 return
-            username = packet.json_payload()["username"]
+            nonce = new_nonce()
             with self._lock:
+                self._challenges[transport] = (packet.json_payload()["username"], nonce)
+            transport.send(p.make_auth_challenge(nonce, self.salt, TEST_ITERATIONS))
+        elif packet.type is MessageType.AUTH_RESPONSE:
+            with self._lock:
+                username, nonce = self._challenges.pop(transport)
+            fields = packet.json_payload()
+            client_nonce, proof = p.hex_field(fields, "client_nonce"), p.hex_field(fields, "proof")
+            key = derive_password_key(TEST_PASSWORD, self.salt, TEST_ITERATIONS)
+            if not verify_proof(key, username, nonce, client_nonce, proof):
+                transport.send(p.make_error(ErrorCode.AUTH_FAILED.value, "wrong password"))
+                transport.close()
+                return
+            secure = SecureTransport(transport,
+                                     SessionKeys(key, nonce, client_nonce).channel(True))
+            with self._lock:
+                self._secure[transport] = secure
                 client_id = self._next_client_id
                 self._next_client_id += 1
                 self._users[username.lower()] = transport
                 self._names[transport] = username
-            transport.send(p.make_welcome(client_id, "Fake", [username]))
-            transport.send(p.make_user_list([username]))
+            secure.send(p.make_welcome(client_id, "Fake", [username]))
+            secure.send(p.make_user_list([username]))
         elif packet.type in (MessageType.FILE_START, MessageType.FILE_CHUNK,
                              MessageType.FILE_END):
             self._relay_file_packet(transport, packet)
         elif packet.type is MessageType.CHAT:
             payload = packet.json_payload()
-            transport.send(p.make_chat(payload["text"], payload["to"], sender=USERNAME,
+            self._out(transport).send(p.make_chat(payload["text"], payload["to"], sender=USERNAME,
                                        timestamp=time.time()))
         elif packet.type is MessageType.PING and not self.silent:
-            transport.send(p.make_pong())
+            self._out(transport).send(p.make_pong())
         elif packet.type is MessageType.BYE:
             transport.close()
 
@@ -206,9 +237,10 @@ class FakeServer:
                     self._routes[fields["transfer_id"]] = target
                     self._chunks_seen[fields["transfer_id"]] = 0
             if target is None:
-                transport.send(p.make_error(ErrorCode.UNKNOWN_USER.value, "no such user"))
+                self._out(transport).send(p.make_error(ErrorCode.UNKNOWN_USER.value,
+                                                       "no such user"))
                 return
-            target.send(p.make_file_start(
+            self._out(target).send(p.make_file_start(
                 fields["transfer_id"], fields["filename"], fields["size"],
                 fields["total_chunks"], fields["checksum"], to=fields["to"], sender=sender,
             ))
@@ -232,11 +264,12 @@ class FakeServer:
                 return
             if seen == self.drop_target_after_chunks:
                 target.close()
-                transport.send(p.make_error(ErrorCode.UNKNOWN_USER.value, "The recipient left.",
-                                            transfer_id=transfer_id))
+                self._out(transport).send(p.make_error(ErrorCode.UNKNOWN_USER.value,
+                                                       "The recipient left.",
+                                                       transfer_id=transfer_id))
                 return
         try:
-            target.send(packet)
+            self._out(target).send(packet)
         except ConnectionClosedError:
             pass  # receiver already gone
 
@@ -279,7 +312,8 @@ def chat_client(event_bus: EventBus) -> Iterator[ChatClient]:
 
 
 def make_config(port: int, **overrides: object) -> ClientConfig:
-    config = ClientConfig(host=HOST, port=port, mode=TransportMode.TCP, username=USERNAME)
+    config = ClientConfig(host=HOST, port=port, mode=TransportMode.TCP, username=USERNAME,
+                          password=TEST_PASSWORD)
     for name, value in overrides.items():
         setattr(config, name, value)
     return config

@@ -7,6 +7,7 @@ Every server listens on port 0 so parallel runs never collide (D-15).
 
 from __future__ import annotations
 
+import concurrent.futures
 import queue
 import threading
 import time
@@ -45,6 +46,7 @@ from socketlink.common.protocol import (
 from socketlink.common.transport import TcpTransport, Transport
 from socketlink.reliability.reliable_udp import ReliableUdpTransport
 from socketlink.server.server import ChatServer
+from tests.conftest import AnyUserAccounts, login
 
 pytestmark = pytest.mark.integration
 
@@ -70,6 +72,14 @@ def wait_for_event(
             raise TimeoutError(f"no {event_type.name} event within {WAIT} s") from None
         if event.type is event_type and (predicate is None or predicate(event)):
             return event
+
+
+def start_login(env: Env, username: str) -> concurrent.futures.Future[tuple[Transport, Packet]]:
+    """Log in from a helper thread, for tests that act while the login is still running."""
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(login, env.connect(), username)
+    executor.shutdown(wait=False)
+    return future
 
 
 def receive_type(transport: Transport, wanted: MessageType) -> Packet:
@@ -107,11 +117,10 @@ class Env:
         self._opened.append(transport)
         return transport
 
-    def join(self, username: str) -> TcpTransport:
-        """Connect, send HELLO and wait for the WELCOME."""
-        transport = self.connect()
-        transport.send(make_hello(username))
-        receive_type(transport, MessageType.WELCOME)
+    def join(self, username: str) -> Transport:
+        """Connect, log in and check the WELCOME. Returns the secure transport."""
+        transport, welcome = login(self.connect(), username)
+        assert welcome.type is MessageType.WELCOME
         return transport
 
     def close_clients(self) -> None:
@@ -122,7 +131,7 @@ class Env:
 def start_env(config: ServerConfig) -> Env:
     bus = EventBus()
     events = bus.subscribe_queue()
-    server = ChatServer(bus, config)
+    server = ChatServer(bus, config, accounts=AnyUserAccounts())
     server.start()
     port = wait_for_event(events, EventType.SERVER_STARTED).data["port"]
     return Env(server, port, events)
@@ -142,10 +151,9 @@ def test_start_publishes_the_real_port(env: Env) -> None:
 
 
 def test_hello_gets_welcome_then_user_list(env: Env) -> None:
-    alice = env.connect()
-    alice.send(make_hello("alice"))
-    welcome = alice.receive(timeout=WAIT)
+    alice, welcome = login(env.connect(), "alice")
     assert welcome.type is MessageType.WELCOME
+    assert welcome.json_payload()["role"] == "user"
     assert welcome.json_payload()["users"] == ["alice"]
     assert isinstance(welcome.json_payload()["client_id"], int)
     assert alice.receive(timeout=WAIT).json_payload()["users"] == ["alice"]
@@ -166,9 +174,7 @@ def test_existing_clients_get_a_new_user_list_when_someone_joins(env: Env) -> No
 def test_duplicate_username_is_rejected_ignoring_case(env: Env) -> None:
     """T-06."""
     env.join("Alice")
-    second = env.connect()
-    second.send(make_hello("alice"))
-    error = receive_type(second, MessageType.ERROR)
+    second, error = login(env.connect(), "alice")
     assert error.json_payload()["code"] == ErrorCode.USERNAME_TAKEN.value
     with pytest.raises(ConnectionClosedError):
         second.receive(timeout=WAIT)
@@ -195,9 +201,7 @@ def test_server_full_is_reported() -> None:
     environment = start_env(ServerConfig(host=HOST, port=0, max_clients=1))
     try:
         environment.join("alice")
-        second = environment.connect()
-        second.send(make_hello("bob"))
-        error = receive_type(second, MessageType.ERROR)
+        _, error = login(environment.connect(), "bob")
         assert error.json_payload()["code"] == ErrorCode.SERVER_FULL.value
     finally:
         environment.close_clients()
@@ -336,20 +340,20 @@ def test_welcome_is_the_first_packet_even_during_a_broadcast(
     alice = env.join("alice")
     original = server_module.make_welcome
 
-    def slow_welcome(client_id: int, server_name: str, users: list[str]) -> Packet:
+    def slow_welcome(*args: object) -> Packet:
         time.sleep(0.5)  # the newcomer is already registered while its WELCOME is delayed
-        return original(client_id, server_name, users)
+        return original(*args)
 
     monkeypatch.setattr(server_module, "make_welcome", slow_welcome)
-    late = env.connect()
-    late.send(make_hello("late"))
+    joining = start_login(env, "late")
     deadline = time.monotonic() + WAIT
     while "late" not in [c.username for c in env.server.get_clients()]:
         assert time.monotonic() < deadline, "late was never registered"
         time.sleep(0.01)
     alice.send(make_chat("said while late is joining"))
     receive_type(alice, MessageType.CHAT)
-    assert late.receive(timeout=WAIT).type is MessageType.WELCOME
+    late, welcome = joining.result()
+    assert welcome.type is MessageType.WELCOME
     # late is registered, so it gets the message too, but only after its WELCOME
     said = receive_type(late, MessageType.CHAT).json_payload()["text"]
     assert said == "said while late is joining"
@@ -362,19 +366,19 @@ def test_private_message_during_registration_is_not_lost(
     alice = env.join("alice")
     original = server_module.make_welcome
 
-    def slow_welcome(client_id: int, server_name: str, users: list[str]) -> Packet:
+    def slow_welcome(*args: object) -> Packet:
         time.sleep(0.5)  # WELCOME is still on its way, the client is already registered
-        return original(client_id, server_name, users)
+        return original(*args)
 
     monkeypatch.setattr(server_module, "make_welcome", slow_welcome)
-    late = env.connect()
-    late.send(make_hello("late"))
+    joining = start_login(env, "late")
     deadline = time.monotonic() + WAIT
     while "late" not in [c.username for c in env.server.get_clients()]:
         assert time.monotonic() < deadline, "late was never registered"
         time.sleep(0.01)
     alice.send(make_chat("psst", to="late"))
-    assert late.receive(timeout=WAIT).type is MessageType.WELCOME
+    late, welcome = joining.result()
+    assert welcome.type is MessageType.WELCOME
     assert receive_type(late, MessageType.CHAT).json_payload()["text"] == "psst"
     for _ in range(3):  # alice must have gotten her own copy and no UNKNOWN_USER error
         try:
@@ -482,10 +486,9 @@ def test_udp_transports_get_network_conditions_and_window_size() -> None:
     try:
         alice = ReliableUdpTransport.connect(HOST, environment.port)
         clients.append(alice)
-        alice.send(make_hello("alice"))
-        receive_type(alice, MessageType.WELCOME)
+        login(alice, "alice")
         environment.server.set_network_conditions(0.25, 20)
-        server_side = environment.server._clients["alice"].transport
+        server_side = environment.server._clients["alice"].transport.inner
         assert isinstance(server_side, ReliableUdpTransport)
         assert (server_side.loss_simulator.loss_rate, server_side.loss_simulator.delay_ms) == (
             0.25,
@@ -496,9 +499,8 @@ def test_udp_transports_get_network_conditions_and_window_size() -> None:
         environment.server.set_network_conditions(0.0, 20)
         bob = ReliableUdpTransport.connect(HOST, environment.port)
         clients.append(bob)
-        bob.send(make_hello("bob"))
-        receive_type(bob, MessageType.WELCOME)
-        later = environment.server._clients["bob"].transport
+        login(bob, "bob")
+        later = environment.server._clients["bob"].transport.inner
         assert isinstance(later, ReliableUdpTransport)
         assert later.loss_simulator.delay_ms == 20
         assert later._window_size == 2
@@ -512,11 +514,10 @@ def test_udp_transports_get_network_conditions_and_window_size() -> None:
 FILE_TYPES = (MessageType.FILE_START, MessageType.FILE_CHUNK, MessageType.FILE_END)
 
 
-def join_as(env: Env, username: str) -> tuple[TcpTransport, int]:
+def join_as(env: Env, username: str) -> tuple[Transport, int]:
     """Like env.join, but also return the client_id from the WELCOME."""
-    transport = env.connect()
-    transport.send(make_hello(username))
-    welcome = receive_type(transport, MessageType.WELCOME)
+    transport, welcome = login(env.connect(), username)
+    assert welcome.type is MessageType.WELCOME
     return transport, welcome.json_payload()["client_id"]
 
 

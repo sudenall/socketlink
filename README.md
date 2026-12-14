@@ -162,7 +162,7 @@ Tam hali, diyagramlarıyla: **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)**
 | **Editör** | VS Code önerilir | Eklentiler: *Python*, *Ruff*, *Draw.io Integration* (Nevin), *Markdown Preview Mermaid Support* |
 | Wireshark | opsiyonel (Meryem zorunlu) | Paket yakalama kanıtı için |
 
-**Uygulamanın çalışması için hiçbir pip paketi gerekmez** (yalnızca standart kütüphane, tasarım kararı D-01). Pip paketleri yalnızca geliştirme ve test içindir.
+**Uygulamanın çalışması için tek pip paketi `cryptography`'dir** (yalnızca AES şifreleme için; `pip install -r requirements.txt`). Geri kalan her şey standart kütüphane (tasarım kararı D-01, güvenlik eklentisiyle güncellendi). Diğer pip paketleri yalnızca geliştirme ve test içindir.
 
 #### İşletim sistemine özel notlar
 - **Windows:** python.org yükleyicisinde *"Add Python to PATH"* işaretle. Komutlarda `python` yerine `py` gerekebilir. İlk sunucu açılışında **Windows Güvenlik Duvarı** izin sorar → *Özel ağlar* için izin ver (başka bilgisayarlardan bağlanmak için şart).
@@ -189,9 +189,12 @@ ruff check .              # "All checks passed!"
 ### 5.3 Çalıştırma / How to Run
 Komutlar **repo kök klasöründen** çalıştırılır (yoksa `import socketlink` bulunamaz):
 ```bash
-python run_server.py      # sunucu dashboard'u
+python -m socketlink.server.accounts add yigit --role admin   # önce hesap aç (şifreyi sorar)
+python -m socketlink.server.accounts add tina --role viewer
+python run_server.py      # sunucu dashboard'u (hesaplar "Accounts..." düğmesinden de yönetilir)
 python run_client.py      # bir client penceresi — birden fazla kullanıcı için birkaç kez aç
 ```
+- **Güvenlik (PROTOCOL.md §8):** her kullanıcı şifreyle girer (nonce'lu challenge-response, şifre ağda geçmez); girişten sonra her paket AES-256 ile şifrelenir ve HMAC-SHA256 ile korunur; roller `admin` (her şey + kullanıcı atma), `user` (sohbet + dosya), `viewer` (yalnızca okur). Hesaplar `accounts.json`'da tuzlu PBKDF2 anahtarı olarak durur, şifrenin kendisi saklanmaz.
 - Aynı bilgisayarda test: client'ta host `127.0.0.1`, port `5050`.
 - **Port meşgulse:** Windows'ta bazı sistem servisleri UDP 5050'yi tutabilir; server `WinError 10048` ("Port 5050 could not be opened") verirse server ve client'larda **aynı** başka bir port seç (örn. `5051`).
 - Farklı bilgisayarlar (aynı Wi-Fi): sunucu bind host `0.0.0.0`; client'lar sunucunun yerel IP'sini girer (Windows `ipconfig`, macOS/Linux `ipconfig getifaddr en0` / `ip addr`).
@@ -219,8 +222,13 @@ All commands must be executed from the **repository root directory** with the vi
    - Opens a client GUI window. Open multiple terminal windows or run several instances simultaneously to test multi-user group chat and file transfers.
    - Enter Server Host (`127.0.0.1` or the server machine's LAN IP) and Port (`5050`).
    - Choose transport mode (**TCP** or **Reliable UDP** matching the server).
-   - Enter a valid username (3 to 16 characters: letters, numbers, underscores).
-   - Click **Connect** to perform the handshake (`HELLO` / `WELCOME`).
+   - Enter a valid username (3 to 16 characters: letters, numbers, underscores) and its password.
+     Accounts are created on the server first: **Accounts...** in the dashboard, or
+     `python -m socketlink.server.accounts add <name> --role admin|user|viewer`.
+   - Click **Connect** to log in (`HELLO` / `AUTH_CHALLENGE` / `AUTH_RESPONSE` / `WELCOME`). The
+     password never crosses the network; after the login every packet is AES-256 encrypted and
+     HMAC-SHA256 protected. The window shows your role: a **viewer** can only read, an **admin**
+     can also kick users (**Kick user** button).
    - *Standalone Client Demo Mode:* `python run_client.py --demo` demonstrates GUI features, mock chat messages, and packet logs without a live server.
 
 3. **Multi-User and Network Simulation Testing:**

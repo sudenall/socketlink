@@ -47,6 +47,7 @@ from socketlink.common.constants import (
     STATS_UPDATE_INTERVAL,
     ByeReason,
     DisconnectReason,
+    Role,
     TransportMode,
 )
 from socketlink.common.events import Event, EventBus, EventType
@@ -54,6 +55,7 @@ from socketlink.common.exceptions import ValidationError
 from socketlink.common.logger import attach_event_bus_handler, get_logger
 from socketlink.common.stats import TransportStats
 from socketlink.gui import theme
+from socketlink.server.accounts import AccountStore
 from socketlink.server.server import ChatServer, ClientInfo
 
 log = get_logger(__name__)
@@ -65,6 +67,7 @@ _MAX_LOG_LINES = 500
 # (column id, heading, widest typical value -> sets the column width)
 _CLIENT_COLUMNS = (
     ("username", "Username", "abcdefghijklmnop"),
+    ("role", "Role", "viewer"),
     ("address", "Address", "192.168.100.100:65535"),
     ("connected_at", "Connected", "00:00:00"),
     ("last_seen", "Last seen", "00:00:00"),
@@ -81,6 +84,7 @@ _STAT_ROWS = (
     ("packets_dropped_simulated", "Simulated drops"),
     ("duplicates_received", "Duplicates received"),
     ("checksum_errors", "Checksum errors"),
+    ("security_errors", "HMAC / replay errors"),
     ("avg_rtt_ms", "Average RTT (ms)"),
 )
 
@@ -199,6 +203,8 @@ class ServerApp:
         self.start_button.pack(side="left", padx=theme.PAD_SMALL)
         self.stop_button = self._button(buttons, "Stop", self._on_stop)
         self.stop_button.pack(side="left", padx=theme.PAD_SMALL)
+        self.accounts_button = self._button(buttons, "Accounts...", self._on_accounts)
+        self.accounts_button.pack(side="left", padx=theme.PAD_SMALL)
 
         self.status_label = self._label(panel, "Stopped", fg=theme.COLOR_DISCONNECTED)
         self.status_label.configure(font=theme.FONT_BOLD)
@@ -336,6 +342,9 @@ class ServerApp:
                                  f"Port {config.port} could not be opened:\n{exc}",
                                  parent=self.root)
             return
+        except ValidationError as exc:  # unreadable accounts file
+            messagebox.showerror("Cannot start server", str(exc), parent=self.root)
+            return
         self.server = server
         self.start_button.configure(state=tk.DISABLED)   # SERVER_STARTED enables the rest
 
@@ -381,6 +390,24 @@ class ServerApp:
         username = selection[0]
         if messagebox.askyesno("Kick client", f"Disconnect '{username}'?", parent=self.root):
             self.server.kick(username)
+
+    def _account_store(self) -> AccountStore:
+        """The running server's accounts (changes apply at once), else the accounts file."""
+        accounts = getattr(self.server, "accounts", None)
+        if isinstance(accounts, AccountStore):
+            return accounts
+        store = AccountStore(ServerConfig().accounts_file)
+        store.load()
+        return store
+
+    def _on_accounts(self) -> None:
+        """Small dialog to add accounts, change roles and remove accounts (server/accounts.py)."""
+        try:
+            store = self._account_store()
+        except ValidationError as exc:
+            messagebox.showerror("Accounts", str(exc), parent=self.root)
+            return
+        AccountsDialog(self.root, store)
 
     # ---- events ------------------------------------------------------------------
     def _poll_events(self) -> None:
@@ -459,6 +486,7 @@ class ServerApp:
         for client in sorted(clients, key=lambda c: c.username.lower()):
             self.client_table.insert("", tk.END, iid=client.username, values=(
                 client.username,
+                client.role,
                 _format_address(client.address),
                 _format_time(client.connected_at),
                 _format_time(client.last_seen),
@@ -598,7 +626,7 @@ class DemoServer(ChatServer):
     def _join(self, name: str, now: float) -> None:
         address = ("127.0.0.1", self._random.randint(49152, 65535))
         with self._clients_lock:
-            self._fake_clients[name] = ClientInfo(name, address, now, now, 0, 0)
+            self._fake_clients[name] = ClientInfo(name, address, now, now, 0, 0, Role.USER.value)
         self._publish(EventType.CLIENT_JOINED, {"username": name, "address": address})
 
     def _fake_traffic(self, now: float) -> None:
@@ -609,7 +637,7 @@ class DemoServer(ChatServer):
                 self._fake_clients[name] = ClientInfo(
                     name, info.address, info.connected_at,
                     now if received else info.last_seen,
-                    info.packets_sent + sent, info.packets_received + received,
+                    info.packets_sent + sent, info.packets_received + received, info.role,
                 )
                 self._stats.add(packets_received=received, packets_sent=sent,
                                 bytes_received=received * 60, bytes_sent=sent * 80)
@@ -622,6 +650,97 @@ class DemoServer(ChatServer):
 
     def _publish(self, event_type: EventType, data: dict[str, object]) -> None:
         self.event_bus.publish(Event(event_type, data, source="server"))
+
+
+class AccountsDialog:
+    """Manage the account database: who may log in and with which Role.
+
+    Passwords are typed here and turned into a salted PBKDF2 key at once; the dialog never
+    shows or stores the password itself.
+    """
+
+    def __init__(self, root: tk.Misc, store: AccountStore) -> None:
+        self.store = store
+        self.window = tk.Toplevel(root, bg=theme.COLOR_PANEL)
+        self.window.title(f"{APP_NAME} - Accounts")
+        self.window.transient(root)
+        frame = tk.Frame(self.window, bg=theme.COLOR_PANEL, padx=theme.PAD, pady=theme.PAD)
+        frame.pack(fill="both", expand=True)
+        self.table = ttk.Treeview(frame, columns=("username", "role"), show="headings",
+                                  selectmode="browse", height=8, style="SocketLink.Treeview")
+        self.table.heading("username", text="Username", anchor="w")
+        self.table.heading("role", text="Role", anchor="w")
+        self.table.grid(row=0, column=0, columnspan=4, sticky="nsew", pady=theme.PAD_SMALL)
+        self.table.bind("<<TreeviewSelect>>", self._on_select)
+
+        self.username_var = tk.StringVar(master=self.window)
+        self.password_var = tk.StringVar(master=self.window)
+        self.role_var = tk.StringVar(master=self.window, value=Role.USER.value)
+        for row, (label, widget) in enumerate((
+            ("Username", tk.Entry(frame, textvariable=self.username_var, font=theme.FONT_NORMAL)),
+            ("Password", tk.Entry(frame, textvariable=self.password_var, show="\u2022",
+                                  font=theme.FONT_NORMAL)),
+            ("Role", ttk.Combobox(frame, textvariable=self.role_var, state="readonly",
+                                  values=[role.value for role in Role], width=10)),
+        ), start=1):
+            tk.Label(frame, text=label, font=theme.FONT_NORMAL, bg=theme.COLOR_PANEL,
+                     fg=theme.COLOR_TEXT).grid(row=row, column=0, sticky="w")
+            widget.grid(row=row, column=1, columnspan=3, sticky="ew", pady=theme.PAD_SMALL)
+        buttons = tk.Frame(frame, bg=theme.COLOR_PANEL)
+        buttons.grid(row=4, column=0, columnspan=4, sticky="w", pady=theme.PAD_SMALL)
+        for text, command in (("Save account", self.save_account),
+                              ("Change role", self.change_role),
+                              ("Remove", self.remove_account)):
+            tk.Button(buttons, text=text, command=command, font=theme.FONT_NORMAL,
+                      bg=theme.COLOR_PANEL, fg=theme.COLOR_TEXT).pack(side="left",
+                                                                      padx=theme.PAD_SMALL)
+        self.notice = tk.Label(frame, text="", font=theme.FONT_NORMAL, bg=theme.COLOR_PANEL,
+                               fg=theme.COLOR_DISCONNECTED, anchor="w")
+        self.notice.grid(row=5, column=0, columnspan=4, sticky="ew")
+        self.refresh()
+
+    def refresh(self) -> None:
+        self.table.delete(*self.table.get_children())
+        for account in self.store.accounts():
+            self.table.insert("", tk.END, iid=account.username,
+                              values=(account.username, account.role.value))
+
+    def _on_select(self, _event: tk.Event | None = None) -> None:
+        selection = self.table.selection()
+        if selection:
+            account = self.store.get(selection[0])
+            if account is not None:
+                self.username_var.set(account.username)
+                self.role_var.set(account.role.value)
+
+    def save_account(self) -> None:
+        """Create the account, or give an existing one a new password and role."""
+        self._apply(lambda: self.store.add(self.username_var.get().strip(),
+                                           self.password_var.get(), self.role_var.get()))
+
+    def change_role(self) -> None:
+        self._apply(lambda: self.store.set_role(self.username_var.get().strip(),
+                                                self.role_var.get()))
+
+    def remove_account(self) -> None:
+        name = self.username_var.get().strip()
+
+        def remove() -> None:
+            if not self.store.remove(name):
+                raise ValidationError(f"No account named '{name}'.")
+
+        self._apply(remove)
+
+    def _apply(self, change: Callable[[], object]) -> None:
+        try:
+            change()
+            self.store.save()
+        except (ValidationError, OSError) as exc:
+            self.notice.configure(text=str(exc), fg=theme.COLOR_DISCONNECTED)
+            return
+        self.password_var.set("")
+        self.notice.configure(text="Saved.", fg=theme.COLOR_CONNECTED)
+        self.refresh()
 
 
 def _stop_server(server: ChatServer) -> None:

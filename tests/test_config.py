@@ -126,7 +126,7 @@ class TestServerConfig(unittest.TestCase):
 
 class TestClientConfig(unittest.TestCase):
     def test_valid_client_config(self) -> None:
-        cfg = ClientConfig(username="alice_123")
+        cfg = ClientConfig(username="alice_123", password="secret1")
         cfg.validate()
         self.assertEqual(cfg.host, DEFAULT_HOST)
         self.assertEqual(cfg.port, DEFAULT_PORT)
@@ -153,8 +153,18 @@ class TestClientConfig(unittest.TestCase):
         valid_names = ["bob", "Alice_99", "admin_user", "DEV123"]
         for name in valid_names:
             with self.subTest(username=name):
-                cfg = ClientConfig(username=name)
+                cfg = ClientConfig(username=name, password="secret1")
                 cfg.validate()
+
+    def test_password_length_is_checked(self) -> None:
+        for password in ("", "12345", "x" * 129):
+            with self.subTest(length=len(password)):
+                with self.assertRaises(ValidationError):
+                    ClientConfig(username="alice", password=password).validate()
+        ClientConfig(username="alice", password="123456").validate()
+
+    def test_password_is_not_in_repr(self) -> None:
+        self.assertNotIn("hunter22", repr(ClientConfig(username="alice", password="hunter22")))
 
     def test_client_invalid_port_and_host(self) -> None:
         with self.assertRaises(ValidationError):

@@ -11,9 +11,10 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from socketlink.common.constants import (
+    ACCOUNTS_FILE,
     DEFAULT_HOST,
     DEFAULT_PORT,
     DEFAULT_WINDOW_SIZE,
@@ -22,6 +23,8 @@ from socketlink.common.constants import (
     MAX_SIMULATED_DELAY_MS,
     MAX_SIMULATED_LOSS,
     MAX_WINDOW_SIZE,
+    PASSWORD_MAX_LENGTH,
+    PASSWORD_MIN_LENGTH,
     USERNAME_PATTERN,
     TransportMode,
 )
@@ -93,6 +96,7 @@ class ServerConfig:
     loss_rate: float = 0.0     # reliable UDP only
     delay_ms: int = 0          # reliable UDP only
     window_size: int = DEFAULT_WINDOW_SIZE
+    accounts_file: str = ACCOUNTS_FILE  # user database, see server/accounts.py
 
     def validate(self) -> None:
         """Validate server configuration parameters. Raises ValidationError on invalid values."""
@@ -111,6 +115,9 @@ class ServerConfig:
 
         if not self.server_name or not isinstance(self.server_name, str):
             raise ValidationError("server_name must be a non-empty string.")
+
+        if not self.accounts_file or not isinstance(self.accounts_file, str):
+            raise ValidationError("accounts_file must be a non-empty string.")
 
         _validate_udp_params(self.loss_rate, self.delay_ms, self.window_size)
 
@@ -158,6 +165,11 @@ class ServerConfig:
             default=DEFAULT_WINDOW_SIZE,
             help=f"Reliable UDP window size 1..{MAX_WINDOW_SIZE}",
         )
+        parser.add_argument(
+            "--accounts-file",
+            default=ACCOUNTS_FILE,
+            help=f"Account database (default: {ACCOUNTS_FILE})",
+        )
 
         parsed = parser.parse_args(args)
         config = cls(
@@ -169,6 +181,7 @@ class ServerConfig:
             loss_rate=parsed.loss_rate,
             delay_ms=parsed.delay_ms,
             window_size=parsed.window_size,
+            accounts_file=parsed.accounts_file,
         )
         config.validate()
         return config
@@ -180,6 +193,7 @@ class ClientConfig:
     port: int = DEFAULT_PORT
     mode: TransportMode = TransportMode.TCP
     username: str = ""
+    password: str = field(default="", repr=False)  # never printed or logged
     auto_reconnect: bool = True
     download_dir: str = DOWNLOAD_DIR
     loss_rate: float = 0.0
@@ -188,6 +202,15 @@ class ClientConfig:
 
     def validate(self) -> None:
         """Validate client configuration parameters. Raises ValidationError on invalid values."""
+        self._validate_without_password()
+        if not isinstance(self.password, str) or not (
+            PASSWORD_MIN_LENGTH <= len(self.password) <= PASSWORD_MAX_LENGTH
+        ):
+            raise ValidationError(
+                f"Password must be {PASSWORD_MIN_LENGTH} to {PASSWORD_MAX_LENGTH} characters."
+            )
+
+    def _validate_without_password(self) -> None:
         _validate_ip_or_host(self.host)
         _validate_port(self.port)
         self.mode = _normalize_mode(self.mode)
@@ -212,7 +235,10 @@ class ClientConfig:
 
     @classmethod
     def from_args(cls, args: list[str] | None = None) -> ClientConfig:
-        """Parse CLI arguments into a ClientConfig instance. Validates if username is provided."""
+        """Parse CLI arguments into a ClientConfig instance. Validates if username is provided.
+
+        There is no --password: a password on the command line stays in the shell history.
+        The GUI asks for it, and connect() validates it."""
         parser = argparse.ArgumentParser(description="SocketLink Client Configuration")
         parser.add_argument(
             "--host", default=DEFAULT_HOST, help=f"Server host IP (default: {DEFAULT_HOST})"
@@ -263,5 +289,5 @@ class ClientConfig:
             window_size=parsed.window_size,
         )
         if config.username:
-            config.validate()
+            config._validate_without_password()
         return config

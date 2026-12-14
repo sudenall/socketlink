@@ -25,6 +25,10 @@ Ownership of state changes:
     - Every connection attempt gets a fresh `_stop_event`, so threads of an old
       session can never keep running in a new one.
 
+Login (PROTOCOL.md 8.1): HELLO -> AUTH_CHALLENGE -> AUTH_RESPONSE -> WELCOME. The password
+only stays in ClientConfig; the network sees HMAC(K, nonces) and, after the login, AES + HMAC
+protected packets (SecureTransport).
+
 Error events: an ERROR packet from the server is published with the server's `code`
 (ErrorCode). Failures the client detects itself use ClientErrorCode (CONNECTION_REFUSED,
 CONNECT_TIMEOUT, CONNECTION_LOST, PROTOCOL_ERROR, INVALID_STATE).
@@ -59,10 +63,13 @@ from socketlink.common.constants import (
     ErrorCode,
     FileFailReason,
     MessageType,
+    PacketFlag,
+    Role,
 )
 from socketlink.common.events import Event, EventBus, EventType
 from socketlink.common.exceptions import (
     ConnectionClosedError,
+    IntegrityError,
     InvalidStateError,
     MalformedPacketError,
     ProtocolError,
@@ -74,17 +81,32 @@ from socketlink.common.exceptions import (
 from socketlink.common.logger import get_logger
 from socketlink.common.protocol import (
     Packet,
+    hex_field,
+    make_admin,
+    make_auth_response,
     make_bye,
     make_chat,
     make_hello,
     make_ping,
     make_transfer_id,
 )
+from socketlink.common.security import (
+    SecureChannel,
+    SecureTransport,
+    SessionKeys,
+    compute_proof,
+    derive_password_key,
+    new_nonce,
+)
 from socketlink.common.stats import TransportStats
 from socketlink.common.transport import Transport, create_transport
 from socketlink.transfer.file_transfer import FileReceiver, FileSender
 
 log = get_logger(__name__)
+
+# A challenge asking for more PBKDF2 rounds than this is refused: a fake server could otherwise
+# keep the client busy for minutes.
+_MAX_PBKDF2_ITERATIONS = 2_000_000
 
 # Largest per-client transfer counter (PROTOCOL.md 4.1); after it the counter wraps to 1.
 _MAX_TRANSFER_COUNTER = (1 << TRANSFER_ID_COUNTER_BITS) - 1
@@ -110,6 +132,7 @@ class ChatClient:
         self._state_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._client_id: int | None = None
+        self._role: Role | None = None  # from WELCOME: what the server lets this account do
         self._last_received = time.monotonic()
         # RTT measured with PING/PONG (perf_counter: fine resolution on every OS)
         self._rtt_lock = threading.Lock()
@@ -126,6 +149,11 @@ class ChatClient:
     @property
     def state(self) -> ConnectionState:
         return self._state
+
+    @property
+    def role(self) -> Role | None:
+        """The account's role while connected (None before the first WELCOME)."""
+        return self._role
 
     def _set_state(self, new_state: ConnectionState) -> None:
         """Validate against STATE_TRANSITIONS, update, publish STATE_CHANGED.
@@ -221,6 +249,16 @@ class ChatClient:
                          name=f"cli-upload-{transfer_id}", daemon=True).start()
         log.info("Sending %s to %s (transfer %d)", path, to, transfer_id)
         return transfer_id
+
+    def kick_user(self, username: str) -> None:
+        """Admin only: ask the server to remove `username`. The server checks the role and
+        answers PERMISSION_DENIED for anyone else. Raises InvalidStateError if not CONNECTED,
+        ValidationError for an invalid username."""
+        if self._state is not ConnectionState.CONNECTED:
+            raise InvalidStateError(f"kick_user() is not allowed in state {self._state.name}.")
+        if not re.fullmatch(USERNAME_PATTERN, username):
+            raise ValidationError(f"Invalid username: {username!r}.")
+        self._send_packet(make_admin("kick", username))
 
     def get_stats(self) -> dict[str, int | float]:
         """Counters of the current transport plus the PING/PONG round-trip time.
@@ -364,11 +402,12 @@ class ChatClient:
             with self._transfer_lock:
                 self._uploads.pop(sender.transfer_id, None)
 
-    def _stop_upload_on_error(self, transfer_id: object) -> None:
+    def _stop_upload_on_error(self, transfer_id: object, code: str = "") -> None:
         """An ERROR with a transfer_id (PROTOCOL.md 5.4, v1.1) ends that upload: the server
         drops its remaining chunks (e.g. the recipient left), so it must not end as
         FILE_COMPLETED. The upload stops after its current chunk with FILE_FAILED
-        recipient_left. An upload that already finished, or an unknown id, is ignored.
+        recipient_left (permission_denied when a viewer tried to send). An upload that already
+        finished, or an unknown id, is ignored.
         """
         if not isinstance(transfer_id, int) or isinstance(transfer_id, bool):
             return
@@ -376,7 +415,9 @@ class ChatClient:
             sender = self._uploads.get(transfer_id)
         if sender is not None:
             log.info("Upload %d stopped by the server", transfer_id)
-            sender.cancel(FileFailReason.RECIPIENT_LEFT.value)
+            reason = (FileFailReason.PERMISSION_DENIED if code == ErrorCode.PERMISSION_DENIED.value
+                      else FileFailReason.RECIPIENT_LEFT)
+            sender.cancel(reason.value)
 
     def _cancel_uploads(self) -> None:
         """User disconnect: every upload stops after its current chunk (reason cancelled)."""
@@ -430,11 +471,13 @@ class ChatClient:
         threading.Thread(target=self._heartbeat_loop, name="cli-heartbeat", daemon=True).start()
 
     def _open_session(self, stop_event: threading.Event) -> tuple[Transport, dict[str, Any]]:
-        """Connect, send HELLO and wait up to CONNECT_TIMEOUT for WELCOME.
+        """Connect and log in (HELLO, AUTH_CHALLENGE, AUTH_RESPONSE), then wait for WELCOME,
+        each step within CONNECT_TIMEOUT.
 
-        Returns (transport, WELCOME payload). Raises ConnectionRefusedError / OSError
+        Returns (SecureTransport, WELCOME payload). Raises ConnectionRefusedError / OSError
         (no server), TransportTimeoutError (no answer), _HandshakeError (server sent
-        ERROR), ProtocolError / TransportError (bad answer or lost connection).
+        ERROR, e.g. AUTH_FAILED), ProtocolError / TransportError (bad answer or lost
+        connection), IntegrityError (the server could not prove it knows the password).
         The transport is closed on every failure.
         """
         config = self.config
@@ -445,35 +488,67 @@ class ChatClient:
             transport.set_network_conditions(config.loss_rate, config.delay_ms)
             transport.set_window_size(config.window_size)
             transport.send(make_hello(config.username))
-            deadline = time.monotonic() + CONNECT_TIMEOUT
-            while True:
-                if stop_event.is_set():
-                    raise ConnectionClosedError("Connection attempt cancelled by the user.")
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TransportTimeoutError(
-                        f"No WELCOME from the server within {CONNECT_TIMEOUT} s."
-                    )
-                try:
-                    packet = transport.receive(timeout=min(SOCKET_TIMEOUT, remaining))
-                except TransportTimeoutError:
-                    continue
-                if packet.type is MessageType.WELCOME:
-                    welcome = packet.json_payload()
-                    self._require_keys(welcome, ("client_id", "users"), packet)
-                    return transport, welcome
-                if packet.type is MessageType.ERROR:
-                    error = packet.json_payload()
-                    raise _HandshakeError(str(error.get("code", "")),
-                                          str(error.get("message", "")))
-                log.debug("Ignoring %s before WELCOME", packet.type.name)
+            challenge = self._await_reply(transport, MessageType.AUTH_CHALLENGE, stop_event)
+            nonce = hex_field(challenge, "nonce")
+            salt = hex_field(challenge, "salt")
+            iterations = challenge.get("iterations")
+            if (not isinstance(iterations, int) or isinstance(iterations, bool)
+                    or not 1 <= iterations <= _MAX_PBKDF2_ITERATIONS):
+                raise MalformedPacketError("AUTH_CHALLENGE has an invalid 'iterations'.")
+            key = derive_password_key(config.password, salt, iterations)
+            client_nonce = new_nonce()
+            transport.send(make_auth_response(
+                client_nonce, compute_proof(key, config.username, nonce, client_nonce)
+            ))
+            # The WELCOME is the first protected packet: if it opens with the session keys,
+            # the server knows K too, so the client has authenticated the server as well.
+            channel = SessionKeys(key, nonce, client_nonce).channel(is_server=False)
+            welcome = self._await_reply(transport, MessageType.WELCOME, stop_event, channel)
+            self._require_keys(welcome, ("client_id", "users"), Packet(MessageType.WELCOME))
+            return SecureTransport(transport, channel), welcome
         except (SocketLinkError, OSError):
             transport.close()
             raise
 
+    def _await_reply(self, transport: Transport, expected: MessageType,
+                     stop_event: threading.Event,
+                     channel: SecureChannel | None = None) -> dict[str, Any]:
+        """Wait up to CONNECT_TIMEOUT for `expected` and return its JSON payload.
+
+        An ERROR raises _HandshakeError. With a `channel`, protected packets are opened first;
+        a plain ERROR is still accepted, because a refused login has no session keys.
+        """
+        deadline = time.monotonic() + CONNECT_TIMEOUT
+        while True:
+            if stop_event.is_set():
+                raise ConnectionClosedError("Connection attempt cancelled by the user.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TransportTimeoutError(
+                    f"No {expected.name} from the server within {CONNECT_TIMEOUT} s."
+                )
+            try:
+                packet = transport.receive(timeout=min(SOCKET_TIMEOUT, remaining))
+            except TransportTimeoutError:
+                continue
+            if channel is not None and packet.flags & PacketFlag.ENCRYPTED:
+                packet = channel.open(packet)  # IntegrityError: not the real server
+            elif channel is not None and packet.type is not MessageType.ERROR:
+                raise IntegrityError(f"{packet.type.name} arrived without protection.")
+            if packet.type is expected:
+                return packet.json_payload()
+            if packet.type is MessageType.ERROR:
+                error = packet.json_payload()
+                raise _HandshakeError(str(error.get("code", "")), str(error.get("message", "")))
+            log.debug("Ignoring %s before %s", packet.type.name, expected.name)
+
     def _activate_session(self, welcome: dict[str, Any]) -> None:
         """Called once a WELCOME arrived and self._transport is set: go CONNECTED."""
         self._client_id = int(welcome["client_id"])
+        try:
+            self._role = Role(welcome.get("role", Role.USER.value))
+        except ValueError:
+            self._role = Role.VIEWER  # unknown role: assume the least privilege
         self._last_received = time.monotonic()
         self._set_state(ConnectionState.CONNECTED)
         config = self.config
@@ -484,8 +559,10 @@ class ChatClient:
             "mode": config.mode,
             "username": config.username,
             "client_id": self._client_id,
+            "role": self._role.value,
         })
-        self._publish(EventType.USER_LIST_UPDATED, {"users": list(welcome["users"])})
+        self._publish(EventType.USER_LIST_UPDATED, {"users": list(welcome["users"]),
+                                                    "roles": dict(welcome.get("roles") or {})})
 
     def _finish_user_disconnect(self) -> bool:
         """CONNECTED -> DISCONNECTING -> DISCONNECTED with BYE. Returns False when the
@@ -595,7 +672,8 @@ class ChatClient:
         elif message_type is MessageType.USER_LIST:
             payload = packet.json_payload()
             self._require_keys(payload, ("users",), packet)
-            self._publish(EventType.USER_LIST_UPDATED, {"users": list(payload["users"])})
+            self._publish(EventType.USER_LIST_UPDATED, {"users": list(payload["users"]),
+                                                        "roles": dict(payload.get("roles") or {})})
         elif message_type is MessageType.PONG:
             self._record_pong()
         elif message_type is MessageType.ERROR:
@@ -603,7 +681,7 @@ class ChatClient:
             code = str(payload.get("code", ""))
             message = str(payload.get("message", ""))
             log.warning("Server error %s: %s", code, message)
-            self._stop_upload_on_error(payload.get("transfer_id"))
+            self._stop_upload_on_error(payload.get("transfer_id"), code)
             self._publish(EventType.ERROR, {"code": code, "message": message})
         elif message_type is MessageType.BYE:
             bye_reason = str(packet.json_payload().get("reason", ""))
@@ -676,7 +754,7 @@ class ChatClient:
             return ClientErrorCode.CONNECTION_REFUSED.value
         if isinstance(exc, (TimeoutError, TransportTimeoutError)):
             return ClientErrorCode.CONNECT_TIMEOUT.value
-        if isinstance(exc, ProtocolError):
+        if isinstance(exc, (ProtocolError, IntegrityError)):
             return ClientErrorCode.PROTOCOL_ERROR.value
         if isinstance(exc, InvalidStateError):
             return ClientErrorCode.INVALID_STATE.value

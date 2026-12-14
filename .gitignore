@@ -20,6 +20,7 @@ env/
 Thumbs.db
 
 # Runtime output (never commit)
+accounts.json
 logs/
 downloads/
 results/raw/
