@@ -323,10 +323,7 @@ class ClientHandler(threading.Thread):
                 f"Username must match {USERNAME_PATTERN} (3-16 letters, digits or _).",
             )
             return
-        locked_for = self.server.throttle.locked_for(username)
-        if locked_for > 0:
-            self._reject(ErrorCode.ACCOUNT_LOCKED,
-                         f"Too many wrong passwords. Try again in {locked_for:.0f} s.")
+        if self._reject_if_locked(username):
             return
         nonce = new_nonce()
         self._challenge = (username, nonce)
@@ -342,6 +339,10 @@ class ClientHandler(threading.Thread):
         proof = hex_field(payload, "proof")
         if len(client_nonce) != NONCE_SIZE:
             raise MalformedPacketError(f"client_nonce must be {NONCE_SIZE} bytes.")
+        # Checked again here: a connection that got its challenge before the account was locked
+        # could otherwise keep guessing passwords.
+        if self._reject_if_locked(username):
+            return
         account = self.server.accounts.get(username)
         if account is None or not verify_proof(account.key, username, nonce, client_nonce, proof):
             self._login_failed(username)
@@ -356,6 +357,15 @@ class ClientHandler(threading.Thread):
         except RegistrationError as exc:
             log.info("Rejected %s: %s", self._label, exc)
             self._reject(exc.code, str(exc))
+
+    def _reject_if_locked(self, username: str) -> bool:
+        """ERROR ACCOUNT_LOCKED and close if `username` is locked; True when it was."""
+        locked_for = self.server.throttle.locked_for(username)
+        if locked_for <= 0:
+            return False
+        self._reject(ErrorCode.ACCOUNT_LOCKED,
+                     f"Too many wrong passwords. Try again in {locked_for:.0f} s.")
+        return True
 
     def _login_failed(self, username: str) -> None:
         """Same answer for an unknown user and a wrong password; report it on the dashboard."""

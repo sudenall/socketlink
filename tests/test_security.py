@@ -359,6 +359,38 @@ def test_lockout_after_five_wrong_passwords(secure_env: SecureEnv) -> None:
     secure_env.join("yigit")  # other accounts are not affected
 
 
+def test_lockout_also_stops_connections_that_already_have_a_challenge(
+        secure_env: SecureEnv) -> None:
+    """Six connections get their challenge first; five wrong answers lock the account, so the
+    sixth is refused even with the right password (the lock is checked at AUTH_RESPONSE too)."""
+    pending = []
+    for _ in range(6):
+        transport = secure_env.connect()
+        transport.send(p.make_hello("sude"))
+        challenge = transport.receive(timeout=WAIT)
+        assert challenge.type is MessageType.AUTH_CHALLENGE
+        pending.append((transport, challenge.json_payload()))
+
+    def answer(transport: Transport, fields: dict, password: str) -> p.Packet:
+        nonce, salt = bytes.fromhex(fields["nonce"]), bytes.fromhex(fields["salt"])
+        key = derive_password_key(password, salt, fields["iterations"])
+        client_nonce = new_nonce()
+        transport.send(p.make_auth_response(client_nonce,
+                                            compute_proof(key, "sude", nonce, client_nonce)))
+        return transport.receive(timeout=WAIT)
+
+    for transport, fields in pending[:5]:
+        assert answer(transport, fields, "wrong-pass").json_payload()["code"] == \
+            ErrorCode.AUTH_FAILED.value
+    last, fields = pending[5]
+    reply = answer(last, fields, PASSWORDS["sude"])
+    assert reply.type is MessageType.ERROR
+    assert reply.json_payload()["code"] == ErrorCode.ACCOUNT_LOCKED.value
+    with pytest.raises(ConnectionClosedError):
+        last.receive(timeout=WAIT)
+    assert secure_env.server.get_clients() == []
+
+
 def test_auth_response_without_hello_is_rejected(secure_env: SecureEnv) -> None:
     transport = secure_env.connect()
     transport.send(p.make_auth_response(new_nonce(), bytes(32)))
