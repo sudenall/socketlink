@@ -35,7 +35,7 @@ from socketlink.common.constants import ConnectionState, DisconnectReason, Trans
 from socketlink.common.events import Event, EventBus, EventType
 from socketlink.server import server as server_module
 from socketlink.server.server import ChatServer
-from tests.conftest import wait_for_event
+from tests.conftest import TEST_PASSWORD, AnyUserAccounts, wait_for_event
 
 pytestmark = pytest.mark.integration
 
@@ -52,7 +52,8 @@ class Cluster:
     def __init__(self) -> None:
         self.server_bus = EventBus()
         self.server_events = self.server_bus.subscribe_queue()
-        self.server = ChatServer(self.server_bus, ServerConfig(host=HOST, port=0))
+        self.server = ChatServer(self.server_bus, ServerConfig(host=HOST, port=0),
+                                 accounts=AnyUserAccounts())
         self.port = 0
         self.clients: list[ChatClient] = []
 
@@ -69,7 +70,8 @@ class Cluster:
         bus = EventBus()
         events = bus.subscribe_queue()
         chat = ChatClient(bus, ClientConfig(host=HOST, port=self.port, mode=TransportMode.TCP,
-                                            username=username, auto_reconnect=auto_reconnect))
+                                            username=username, password=TEST_PASSWORD,
+                                            auto_reconnect=auto_reconnect))
         if wake_up is not None:
             heartbeat = chat._heartbeat_loop
 

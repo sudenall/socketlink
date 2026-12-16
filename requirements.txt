@@ -1,0 +1,2 @@
+# Runtime: the standard library plus one package for AES (common/security.py).
+cryptography>=42

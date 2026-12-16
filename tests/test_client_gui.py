@@ -28,6 +28,7 @@ from socketlink.common.events import Event, EventBus, EventType  # noqa: E402
 from socketlink.common.exceptions import ValidationError  # noqa: E402
 from socketlink.common.transport import TcpListener  # noqa: E402
 from socketlink.gui.client_gui import ClientApp, DemoClient  # noqa: E402
+from tests.conftest import TEST_PASSWORD  # noqa: E402
 
 
 def _exists(root: tk.Tk) -> bool:
@@ -83,6 +84,7 @@ def _configure(app: ClientApp, host: str, port: int, mode: TransportMode,
     app.port_var.set(str(port))
     app.mode_var.set(mode.value)
     app.username_var.set(username)
+    app.password_var.set(TEST_PASSWORD)
 
 
 def test_initial_controls_and_invalid_input(app: ClientApp) -> None:
@@ -108,6 +110,7 @@ def test_real_connect_broadcast_private_message_and_disconnect(app: ClientApp,
     peer_bus.subscribe(None, peer_events.append)
     peer = ChatClient(peer_bus, ClientConfig(
         host=server.host, port=server.port, mode=server.mode, username="Everyone",
+        password=TEST_PASSWORD,
         auto_reconnect=False,
     ))
     peer.connect()
@@ -152,7 +155,8 @@ def test_real_connect_broadcast_private_message_and_disconnect(app: ClientApp,
 def test_rejected_username_keeps_error_detail(app: ClientApp, running_server) -> None:
     server = running_server
     peer = ChatClient(EventBus(), ClientConfig(
-        host=server.host, port=server.port, username="taken", auto_reconnect=False,
+        host=server.host, port=server.port, username="taken", password=TEST_PASSWORD,
+        auto_reconnect=False,
     ))
     peer.connect()
     try:
@@ -402,6 +406,7 @@ def test_file_dialog_to_real_receiver(app: ClientApp, running_server, tmp_path,
     peer_bus.subscribe(EventType.FILE_COMPLETED, received.append)
     peer = ChatClient(peer_bus, ClientConfig(
         host=server.host, port=server.port, mode=server.mode, username="bob",
+        password=TEST_PASSWORD,
         auto_reconnect=False, download_dir=str(tmp_path / "downloads"),
     ))
     peer.connect()

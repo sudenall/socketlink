@@ -22,7 +22,10 @@ from socketlink.client.client import ChatClient
 from socketlink.common.config import ClientConfig, ServerConfig
 from socketlink.common.constants import DEFAULT_WINDOW_SIZE, TransportMode
 from socketlink.common.events import Event, EventBus, EventType
+from socketlink.server.accounts import AccountStore
 from socketlink.server.server import ChatServer
+
+PASSWORD = "bench-password"  # every benchmark client logs in with it
 
 EVENT_TIMEOUT = 10.0
 
@@ -69,6 +72,8 @@ class Cluster:
         self.delay_ms = delay_ms
         self.window_size = window_size
         self.server_bus = EventBus()
+        # In memory; few PBKDF2 rounds so logging in many clients stays fast.
+        self.accounts = AccountStore(None, iterations=1000)
         self.server = ChatServer(
             self.server_bus,
             ServerConfig(
@@ -79,6 +84,7 @@ class Cluster:
                 delay_ms=delay_ms,
                 window_size=window_size,
             ),
+            accounts=self.accounts,
         )
         self.peers: list[Peer] = []
         self._host = "127.0.0.1"
@@ -112,6 +118,7 @@ class Cluster:
     ) -> Peer:
         bus = EventBus()
         events = bus.subscribe_queue()
+        self.accounts.add(username, PASSWORD)
         extra = {} if download_dir is None else {"download_dir": download_dir}
         client = ChatClient(
             bus,
@@ -120,6 +127,7 @@ class Cluster:
                 port=self._port,
                 mode=self.mode,
                 username=username,
+                password=PASSWORD,
                 auto_reconnect=auto_reconnect,
                 loss_rate=self.loss_rate,
                 delay_ms=self.delay_ms,

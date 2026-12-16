@@ -45,6 +45,9 @@ def _all_packets() -> list[p.Packet]:
         p.make_file_end(3),
         p.make_error("USERNAME_TAKEN", "Username 'sude' is already in use."),
         p.make_bye(),
+        p.make_auth_challenge(bytes(16), b"salt" * 4, 1000),
+        p.make_auth_response(bytes(range(16)), bytes(32)),
+        p.make_admin("kick", "tina"),
     ]
 
 

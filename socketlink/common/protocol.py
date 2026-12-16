@@ -159,10 +159,39 @@ def make_hello(username: str) -> Packet:
     return _json_packet(MessageType.HELLO, {"username": username})
 
 
-def make_welcome(client_id: int, server_name: str, users: list[str]) -> Packet:
+def make_auth_challenge(nonce: bytes, salt: bytes, iterations: int) -> Packet:
+    """Server -> client after HELLO (PROTOCOL.md 8.1). Byte fields travel as hex text."""
+    return _json_packet(
+        MessageType.AUTH_CHALLENGE,
+        {"nonce": nonce.hex(), "salt": salt.hex(), "iterations": iterations},
+    )
+
+
+def make_auth_response(client_nonce: bytes, proof: bytes) -> Packet:
+    """Client -> server: its own nonce and HMAC(K, ...) (PROTOCOL.md 8.1)."""
+    return _json_packet(
+        MessageType.AUTH_RESPONSE, {"client_nonce": client_nonce.hex(), "proof": proof.hex()}
+    )
+
+
+def hex_field(payload: dict[str, Any], key: str) -> bytes:
+    """`payload[key]` decoded from hex, or MalformedPacketError."""
+    value = payload.get(key)
+    if not isinstance(value, str):
+        raise MalformedPacketError(f"The packet needs a hex text field '{key}'.")
+    try:
+        return bytes.fromhex(value)
+    except ValueError:
+        raise MalformedPacketError(f"Field '{key}' is not valid hex.") from None
+
+
+def make_welcome(client_id: int, server_name: str, users: list[str], role: str = "user",
+                 roles: dict[str, str] | None = None) -> Packet:
+    """`role` is the new client's own Role value; `roles` maps every user to theirs."""
     return _json_packet(
         MessageType.WELCOME,
-        {"client_id": client_id, "server_name": server_name, "users": users},
+        {"client_id": client_id, "server_name": server_name, "users": users, "role": role,
+         "roles": roles or {}},
     )
 
 
@@ -189,8 +218,8 @@ def make_pong() -> Packet:
     return Packet(type=MessageType.PONG)
 
 
-def make_user_list(users: list[str]) -> Packet:
-    return _json_packet(MessageType.USER_LIST, {"users": users})
+def make_user_list(users: list[str], roles: dict[str, str] | None = None) -> Packet:
+    return _json_packet(MessageType.USER_LIST, {"users": users, "roles": roles or {}})
 
 
 def make_file_start(transfer_id: int, filename: str, size: int, total_chunks: int,
@@ -237,6 +266,11 @@ def make_error(code: str, message: str, transfer_id: int | None = None) -> Packe
     if transfer_id is not None:
         fields["transfer_id"] = transfer_id
     return _json_packet(MessageType.ERROR, fields)
+
+
+def make_admin(action: str, target: str) -> Packet:
+    """Admin -> server moderation command; `action` is "kick" (PROTOCOL.md 8.3)."""
+    return _json_packet(MessageType.ADMIN, {"action": action, "target": target})
 
 
 def make_bye(reason: str = ByeReason.CLIENT_QUIT.value) -> Packet:

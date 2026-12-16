@@ -16,7 +16,7 @@ from socketlink.client.client import ChatClient
 from socketlink.common.config import ClientConfig
 from socketlink.common.constants import TransportMode
 from socketlink.common.events import Event, EventBus, EventType
-from tests.conftest import RunningServer, wait_for_event
+from tests.conftest import TEST_PASSWORD, RunningServer, wait_for_event
 
 pytestmark = pytest.mark.integration
 
@@ -51,6 +51,7 @@ def connect_peer(running_server: RunningServer) -> Iterator[ConnectPeer]:
             port=running_server.port,
             mode=running_server.mode,
             username=username,
+            password=TEST_PASSWORD,
             auto_reconnect=False,
         )
         client = ChatClient(bus, config)

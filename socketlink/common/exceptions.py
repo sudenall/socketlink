@@ -58,3 +58,20 @@ class ValidationError(SocketLinkError):
 
 class FileTransferError(SocketLinkError):
     """File could not be read, sent, received or verified."""
+
+
+# --- Security errors (raised by common/security.py) ------------------------- #
+class SecurityError(SocketLinkError):
+    """Base class for authentication and secure-channel problems."""
+
+
+class IntegrityError(SecurityError):
+    """A protected packet failed its HMAC check, was replayed, or was not protected."""
+
+
+class AuthenticationError(SecurityError):
+    """The login was refused. `code` is the server's ErrorCode value."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code

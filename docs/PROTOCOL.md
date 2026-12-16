@@ -1,6 +1,6 @@
 # SocketLink Protokol Spesifikasyonu (v1)
 
-> **Sahibi:** Sude · **Durum:** **Dondurulmuş (v1.0, 2026-10-20; v1.1 geriye uyumlu ek alan)**
+> **Sahibi:** Sude · **Durum:** **Dondurulmuş (v1.0, 2026-10-20; v1.1 geriye uyumlu ek alan; v1.2 güvenlik, §8)**
 >
 > Bu doküman bütün ekibin uyduğu **sözleşmedir**. Server, client, UDP katmanı, dosya transferi ve testler bu dosyaya göre yazılır. Kodda bu dokümanla çelişen bir şey varsa **doküman doğrudur**, kod düzeltilir. Protokolde bir değişiklik gerekiyorsa önce bu dosya PR ile değiştirilir, sonra kod.
 >
@@ -33,7 +33,7 @@
 | `magic` | 2 B | Her zaman `b"SL"`. Farklıysa → `MalformedPacketError` |
 | `version` | 1 B | `PROTOCOL_VERSION = 1`. Farklıysa → `VersionMismatchError` |
 | `type` | 1 B | `MessageType` değeri (bölüm 3) |
-| `flags` | 1 B | `PacketFlag` bitleri: `ACK_REQUIRED=1`, `RETRANSMISSION=2` |
+| `flags` | 1 B | `PacketFlag` bitleri: `ACK_REQUIRED=1`, `RETRANSMISSION=2`, `ENCRYPTED=4` (payload şifreli, §8.2) |
 | `reserved` | 1 B | Her zaman 0 (ileride kullanım için) |
 | `seq` | 4 B | Sıra numarası. TCP'de bilgi amaçlı, UDP'de zorunlu (bölüm 6). ACK paketlerinde 0 |
 | `ack` | 4 B | Yalnızca `ACK` paketinde anlamlı: alınan son sıralı paketin `seq` değeri |
@@ -75,6 +75,9 @@ Bir UDP datagramı = bir paket. Ek çerçeveleme yok. Datagram boyutu `HEADER_SI
 | 10 | `FILE_END` | C→S→C | JSON | Dosya transferi bitti |
 | 11 | `ERROR` | S→C | JSON | Hata bildirimi |
 | 12 | `BYE` | ↔ | JSON | Düzgün bağlantı kapatma |
+| 13 | `AUTH_CHALLENGE` | S→C | JSON | HELLO'ya cevap: nonce, salt, PBKDF2 tur sayısı (§8.1) |
+| 14 | `AUTH_RESPONSE` | C→S | JSON | Client nonce'u ve HMAC kanıtı (§8.1) |
+| 15 | `ADMIN` | C→S | JSON | Yönetici komutu: kullanıcı atma (§8.3) |
 
 > Değerler **asla** yeniden numaralandırılmaz. Yeni tip gerekirse 13'ten devam edilir.
 
@@ -86,8 +89,15 @@ Alan isimleri **snake_case** ve tam olarak aşağıdaki gibidir. `timestamp` her
 // HELLO (C→S)
 { "username": "sude" }
 
-// WELCOME (S→C)
-{ "client_id": 7, "server_name": "SocketLink Server", "users": ["sude", "yusuf"] }
+// AUTH_CHALLENGE (S→C) -- byte alanları hex metin
+{ "nonce": "9f2c...", "salt": "41d0...", "iterations": 200000 }
+
+// AUTH_RESPONSE (C→S)
+{ "client_nonce": "77ab...", "proof": "e3c1..." }
+
+// WELCOME (S→C) -- ilk şifreli paket; "role" bu hesabın rolü, "roles" herkesinki
+{ "client_id": 7, "server_name": "SocketLink Server", "users": ["sude", "yusuf"],
+  "role": "user", "roles": {"sude": "admin", "yusuf": "user"} }
 
 // CHAT  (C→S)  -- to = null => herkese
 { "text": "Merhaba!", "to": null }
@@ -96,7 +106,11 @@ Alan isimleri **snake_case** ve tam olarak aşağıdaki gibidir. `timestamp` her
 { "text": "Merhaba!", "to": null, "from": "sude", "timestamp": 1760688000.123 }
 
 // USER_LIST (S→C)
-{ "users": ["hamit", "sude", "yusuf"] }        // alfabetik sıralı
+{ "users": ["hamit", "sude", "yusuf"],          // alfabetik sıralı
+  "roles": {"hamit": "viewer", "sude": "admin", "yusuf": "user"} }
+
+// ADMIN (C→S) -- yalnızca admin rolü
+{ "action": "kick", "target": "hamit" }
 
 // FILE_START (C→S→C)
 { "transfer_id": 3, "filename": "notes.pdf", "size": 48213,
@@ -134,13 +148,15 @@ struct.pack("!II", transfer_id, chunk_index) + data      # data <= FILE_CHUNK_SI
 ```
 Client                         Server
   |--- (TCP connect / ilk UDP datagramı) --->|
-  |--- HELLO {username} -------------------->|  doğrula
-  |<-- WELCOME {client_id, users} -----------|  başarılıysa
-  |<-- USER_LIST (herkese) ------------------|
+  |--- HELLO {username} -------------------->|  kullanıcı adını doğrula
+  |<-- AUTH_CHALLENGE {nonce, salt, iter} ---|
+  |--- AUTH_RESPONSE {client_nonce, proof} ->|  HMAC kanıtını doğrula (§8.1)
+  |<== WELCOME {client_id, users, role} =====|  başarılıysa; buradan sonra her paket şifreli (==)
+  |<== USER_LIST (herkese) ==================|
         veya
-  |<-- ERROR {USERNAME_TAKEN} ---------------|  ardından sunucu bağlantıyı kapatır
+  |<-- ERROR {AUTH_FAILED} ------------------|  ardından sunucu bağlantıyı kapatır
 ```
-- HELLO'dan önce gelen başka herhangi bir paket → `ERROR NOT_AUTHENTICATED` + bağlantı kapatılır.
+- Giriş bitmeden gelen başka herhangi bir paket → `ERROR NOT_AUTHENTICATED` + bağlantı kapatılır.
 - Sunucu doluysa (`MAX_CLIENTS`) → `ERROR SERVER_FULL` + kapat.
 - Client, `CONNECT_TIMEOUT` içinde WELCOME/ERROR almazsa bağlantıyı kapatır ve `ERROR` olayı yayınlar.
 
@@ -213,7 +229,10 @@ TCP modunda TCP zaten güvenilirlik sağlar; uygulama seviyesinde **ACK kullanı
 | `BAD_CHECKSUM` | Checksum tutmadı | `BadChecksumError` — **TCP transport'u içinde yakalanır**, `receive()` fırlatmaz: paket atılır, `checksum_errors` artar, `PACKET_CORRUPTED` yayınlanır | Paketi atar, bağlantı açık kalır |
 | `MALFORMED_PACKET` | Magic/uzunluk/tip/JSON hatalı | `MalformedPacketError` (`receive()`, `Packet.decode()` veya `json_payload()`) | Hata bildirir; aynı client'tan `MAX_CONSECUTIVE_MALFORMED` (5) kez üst üste → kapatır. TCP'de başlık bozuksa akış hizalanamaz, bu yüzden pratikte kapatmak en güvenlisi |
 | `VERSION_MISMATCH` | Farklı protokol sürümü | `VersionMismatchError` (`receive()`) | Hata bildirir, kapatır |
-| `NOT_AUTHENTICATED` | HELLO'dan önce başka paket | — | Hata bildirir, kapatır |
+| `NOT_AUTHENTICATED` | Giriş (HELLO + AUTH_RESPONSE) bitmeden başka paket | — | Hata bildirir, kapatır |
+| `AUTH_FAILED` | Yanlış şifre veya olmayan kullanıcı (ikisi aynı cevap) | — | Hata bildirir, kapatır, panele raporlar |
+| `ACCOUNT_LOCKED` | Üst üste `MAX_LOGIN_FAILURES` (5) yanlış şifre; `LOCKOUT_SECONDS` (60) boyunca | — | Hata bildirir, kapatır |
+| `PERMISSION_DENIED` | Rol bu isteğe izin vermiyor (viewer CHAT/FILE_START, admin olmayan ADMIN) | — | Yalnızca hata bildirir (dosyada `transfer_id` ile) |
 | `INVALID_USERNAME` | Kural dışı kullanıcı adı | — (`ValidationError` yalnızca client tarafındaki girdi kontrolünde) | Hata bildirir, kapatır |
 | `USERNAME_TAKEN` | Ad kullanımda | — | Hata bildirir, kapatır |
 | `UNKNOWN_USER` | `to` kullanıcısı yok | — | Yalnızca hata bildirir |
@@ -230,7 +249,44 @@ Bunlar protokol hatası değil, **bağlantı durumudur**; `ERROR` paketine karş
 | `TransportTimeoutError` | `receive(timeout)` süresinde tam paket gelmedi | Hata değil; döngüye devam et, `CONNECTION_TIMEOUT` kontrolünü yap. Yarım gelen byte'lar kaybolmaz |
 | `ConnectionClosedError` | Karşı taraf kapattı, bağlantı koptu veya `close()` çağrıldı | Client'ı listeden çıkar (`CLIENT_LEFT`) / yeniden bağlan |
 
-## 8. Değişiklik geçmişi
+## 8. Güvenlik (Kurose & Ross, Bölüm 8)
+
+Kodda: `common/security.py` (anahtarlar, kanal), `server/accounts.py` (hesaplar), `server/server.py` (rol kontrolü).
+
+### 8.1 Kimlik doğrulama: nonce ile challenge-response (ap4.0)
+- Sunucu şifreyi **saklamaz**: hesap başına rastgele `salt` ve `K = PBKDF2-HMAC-SHA256(şifre, salt, iterations)` saklar (`accounts.json`, git'e girmez).
+- HELLO'ya cevap olarak sunucu her girişte yeni bir `nonce` (16 B) gönderir. Client aynı `K`'yi hesaplar ve `proof = HMAC-SHA256(K, "socketlink-auth|" + kullanıcı_adı + nonce + client_nonce)` yollar.
+- Şifre ağda hiç geçmez; kaydedilmiş bir `proof` yeni nonce ile işe yaramaz (playback saldırısı, slayt 8-36).
+- Olmayan kullanıcıya da sahte ama sabit bir salt ile challenge gönderilir ve cevap yine `AUTH_FAILED` olur: dışarıdan hangi kullanıcı adlarının var olduğu anlaşılmaz.
+- 5 yanlış şifreden sonra hesap 60 s kilitlenir (`ACCOUNT_LOCKED`); her başarısız giriş sunucu panelinde `AUTH_FAILED` olarak görünür.
+
+### 8.2 Gizlilik ve mesaj bütünlüğü: güvenli kanal
+- Oturum anahtarları `HMAC(K, etiket + nonce + client_nonce)` ile türetilir: her yön için bir AES anahtarı ve bir MAC anahtarı (client→server ve server→client ayrı; yansıtma saldırısı olmaz).
+- WELCOME dahil girişten sonraki **her paket** korunur; başlıkta `ENCRYPTED` biti set edilir, payload:
+  ```
+  | sayaç 8B | AES-256-CTR şifreli metin | etiket 16B |    etiket = HMAC-SHA256(mac_key, type + sayaç + şifreli_metin)[:16]
+  ```
+- Alıcı önce etiketi (sabit zamanlı karşılaştırma), sonra sayacın büyüdüğünü kontrol eder, sonra çözer. Etiketi tutmayan, sayacı eski (tekrar oynatılmış) veya korumasız gelen paket **atılır**: `security_errors` artar, `PACKET_CORRUPTED {reason: "integrity"}` yayınlanır, bağlantı açık kalır.
+- CRC32 (§2.1) yine durur ve gürültüyü yakalar; HMAC ise kasıtlı değişikliği yakalar (CRC32'yi değiştiren kişi yeniden hesaplayabilir, slayt 8-48; HMAC'i anahtarsız hesaplayamaz).
+- WELCOME'u açabilen client, sunucunun da `K`'yi bildiğini anlar: sunucu da doğrulanmış olur (karşılıklı kimlik doğrulama). Açamazsa bağlantıyı keser.
+- Güvenli kanal bir `Transport` dekoratörüdür (`SecureTransport`): TCP veya güvenilir UDP'nin üstünde çalışır; Go-Back-N ve çerçeveleme değişmez.
+
+### 8.3 Erişim kontrolü: roller
+| Rol | Okur (CHAT, dosya alır) | CHAT gönderir | Dosya gönderir | Kullanıcı atar (`ADMIN kick`) |
+|---|---|---|---|---|
+| `admin` | ✓ | ✓ | ✓ | ✓ |
+| `user` | ✓ | ✓ | ✓ | — |
+| `viewer` | ✓ | — | — | — |
+
+- Kontrolü **sunucu** yapar; client arayüzü yalnızca izin verilmeyen düğmeleri kapatır. İzinsiz istek → `ERROR PERMISSION_DENIED`.
+- Hesap ve rol yönetimi: sunucu panelindeki **Accounts...** penceresi veya `python -m socketlink.server.accounts add <ad> --role admin`.
+
+### 8.4 Sınırlar (bilerek kapsam dışı)
+- `K` sunucu dosyasında durur; dosyayı çalan biri o hesapla giriş yapabilir (SCRAM gibi protokoller bunu da çözer). Dosya yalnızca sunucu bilgisayarında tutulmalı.
+- Sunucu mesajları aktarırken çözer ve alıcının anahtarıyla yeniden şifreler (hop-by-hop); uçtan uca şifreleme değildir.
+- Başlık (tip, seq, uzunluk) şifrelenmez, yalnızca tip HMAC ile korunur.
+
+## 9. Değişiklik geçmişi
 
 | Sürüm | Tarih | Kim | Değişiklik |
 |---|---|---|---|
@@ -240,4 +296,5 @@ Bunlar protokol hatası değil, **bağlantı durumudur**; `ERROR` paketine karş
 | v1.0 | 2026-10-20 | Sude | Dondurulmuş. İçerik v1-draft ile aynı; kod ile belge tutarlılığı kontrol edildi (tip numaraları, sabitler, alan adları, hata kodları) |
 | v1.0.1 | 2026-10-20 | Sude | Açıklama eklendi, davranış değişmedi: §6 `MAX_RETRIES` aşımında `send()` / `receive()` hataları, §7 `MAX_CONSECUTIVE_MALFORMED` sabiti |
 | v1.0.2 | 2026-10-21 | Sude | §4.1: `transfer_id` sunucu genelinde benzersiz, `(client_id << 16) \| sayaç`; §5.4: sunucu yönlendirme kuralı. Paket formatı ve alan adları değişmedi |
+| v1.2 | 2026-12-15 | Yiğit | Güvenlik (§8): `AUTH_CHALLENGE` (13), `AUTH_RESPONSE` (14), `ADMIN` (15); `ENCRYPTED` bayrağı; WELCOME/USER_LIST'e roller; `AUTH_FAILED`, `ACCOUNT_LOCKED`, `PERMISSION_DENIED`. Başlık formatı aynı, ama giriş artık zorunlu: eski client'lar bağlanamaz |
 | v1.1 | 2026-10-23 | Sude | Geriye uyumlu ek (paket formatı aynı; eski alıcılar yeni alanı yok sayar, §4.1): `ERROR` payload'ına opsiyonel `transfer_id`; §5.4: gönderen ayrılınca alıcıya erken `FILE_END`, alıcı ayrılınca göndericiye `ERROR UNKNOWN_USER + transfer_id`. Yusuf'un #44 review'ünde Hamit'in bulduğu iki boşluk |

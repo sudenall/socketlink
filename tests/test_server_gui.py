@@ -19,18 +19,19 @@ tk = pytest.importorskip("tkinter")
 
 from socketlink.common.config import ServerConfig  # noqa: E402
 from socketlink.common.constants import (  # noqa: E402
-    CONNECT_TIMEOUT,
     DisconnectReason,
     MessageType,
+    Role,
     TransportMode,
 )
 from socketlink.common.events import Event, EventBus, EventType  # noqa: E402
 from socketlink.common.exceptions import ValidationError  # noqa: E402
-from socketlink.common.protocol import make_hello  # noqa: E402
 from socketlink.common.transport import TcpTransport  # noqa: E402
 from socketlink.gui import server_gui  # noqa: E402
 from socketlink.gui.server_gui import DemoServer, ServerApp  # noqa: E402
+from socketlink.server.accounts import AccountStore  # noqa: E402
 from socketlink.server.server import ChatServer, ClientInfo  # noqa: E402
+from tests.conftest import AnyUserAccounts, login  # noqa: E402
 
 
 def _drain(q: queue.Queue[Event]) -> list[Event]:
@@ -112,6 +113,13 @@ def dialogs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setattr(server_gui.messagebox, "showinfo", record("info"))
     monkeypatch.setattr(server_gui.messagebox, "askyesno", record("ask", True))
     return shown
+
+
+class _TestChatServer(ChatServer):
+    """The real server with in-memory test accounts instead of accounts.json."""
+
+    def __init__(self, event_bus: EventBus, config: ServerConfig) -> None:
+        super().__init__(event_bus, config, accounts=AnyUserAccounts())
 
 
 def _app(root: tk.Tk, server_class: type[ChatServer] = DemoServer) -> ServerApp:
@@ -339,14 +347,39 @@ def test_log_keeps_only_last_lines(root: tk.Tk) -> None:
 
 def test_show_clients_keeps_selection(root: tk.Tk) -> None:
     app = _app(root)
-    clients = [ClientInfo("bob", ("127.0.0.1", 50001), 0.0, 0.0, 1, 2),
-               ClientInfo("alice", ("127.0.0.1", 50002), 0.0, 0.0, 3, 4)]
+    clients = [ClientInfo("bob", ("127.0.0.1", 50001), 0.0, 0.0, 1, 2, "viewer"),
+               ClientInfo("alice", ("127.0.0.1", 50002), 0.0, 0.0, 3, 4, "admin")]
     app._show_clients(clients)
     assert app.client_table.get_children() == ("alice", "bob")
     app.client_table.selection_set("bob")
     app._show_clients(clients)
     assert app.client_table.selection() == ("bob",)
-    assert app.client_table.item("alice")["values"][4:] == [4, 3]   # packets in, out
+    assert app.client_table.item("alice")["values"][1] == "admin"
+    assert app.client_table.item("alice")["values"][5:] == [4, 3]   # packets in, out
+
+
+def test_accounts_dialog_adds_changes_and_removes(root: tk.Tk, tmp_path) -> None:
+    store = AccountStore(tmp_path / "accounts.json", iterations=1000)
+    dialog = server_gui.AccountsDialog(root, store)
+    dialog.username_var.set("meryem")
+    dialog.password_var.set("short")
+    dialog.save_account()
+    assert "password" in dialog.notice["text"].lower() and store.get("meryem") is None
+    dialog.password_var.set("long-enough")
+    dialog.role_var.set("viewer")
+    dialog.save_account()
+    assert dialog.table.get_children() == ("meryem",)
+    assert dialog.password_var.get() == ""          # the typed password is not kept
+    reloaded = AccountStore(tmp_path / "accounts.json")
+    reloaded.load()
+    assert reloaded.get("meryem").role is Role.VIEWER
+    assert b"long-enough" not in (tmp_path / "accounts.json").read_bytes()
+    dialog.role_var.set("admin")
+    dialog.change_role()
+    assert store.get("meryem").role is Role.ADMIN
+    dialog.remove_account()
+    assert dialog.table.get_children() == ()
+    dialog.window.destroy()
 
 
 def test_on_close_stops_running_server(root: tk.Tk, dialogs: list[str]) -> None:
@@ -360,7 +393,7 @@ def test_on_close_stops_running_server(root: tk.Tk, dialogs: list[str]) -> None:
 # ---- real ChatServer ----------------------------------------------------------------
 @pytest.mark.integration
 def test_real_server_start_join_kick_and_stop(root: tk.Tk, dialogs: list[str]) -> None:
-    app = _app(root, server_class=ChatServer)
+    app = _app(root, server_class=_TestChatServer)
     ports: list[int] = []
     app.event_bus.subscribe(EventType.SERVER_STARTED, lambda e: ports.append(e.data["port"]))
     app.host_var.set("127.0.0.1")
@@ -370,8 +403,8 @@ def test_real_server_start_join_kick_and_stop(root: tk.Tk, dialogs: list[str]) -
         _wait_for(app, lambda: app.status_label.cget("text") == "Running")
         client = TcpTransport.connect("127.0.0.1", ports[0])
         try:
-            client.send(make_hello("alice"))
-            assert client.receive(timeout=CONNECT_TIMEOUT).type == MessageType.WELCOME
+            _, welcome = login(client, "alice")
+            assert welcome.type == MessageType.WELCOME
             _wait_for(app, lambda: "alice" in app.client_table.get_children())
             assert app.client_count_label.cget("text") == "1"
 

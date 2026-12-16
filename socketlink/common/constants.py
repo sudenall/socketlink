@@ -46,6 +46,20 @@ MAX_CHAT_LENGTH = 2000  # characters
 MAX_CONSECUTIVE_MALFORMED = 5  # MALFORMED_PACKETs in a row before the server closes
 
 # --------------------------------------------------------------------------- #
+# Security (see docs/PROTOCOL.md section 8; Kurose & Ross chapter 8)
+# --------------------------------------------------------------------------- #
+PASSWORD_MIN_LENGTH = 6
+PASSWORD_MAX_LENGTH = 128
+PBKDF2_ITERATIONS = 200_000   # PBKDF2-HMAC-SHA256 rounds for a stored password key
+SALT_SIZE = 16                # bytes, random per account
+NONCE_SIZE = 16               # bytes, fresh per login (ap4.0 nonce R)
+MAC_SIZE = 16                 # bytes of HMAC-SHA256 kept as the tag of a protected packet
+SECURE_COUNTER_SIZE = 8       # bytes; message counter of a protected packet (replay defence)
+MAX_LOGIN_FAILURES = 5        # wrong passwords in a row before the account is locked
+LOCKOUT_SECONDS = 60.0
+ACCOUNTS_FILE = "accounts.json"  # server-side user database (git-ignored)
+
+# --------------------------------------------------------------------------- #
 # Timing (seconds unless the name says otherwise)
 # --------------------------------------------------------------------------- #
 SOCKET_TIMEOUT = 1.0         # recv/accept timeout so threads can check their stop flag
@@ -95,6 +109,9 @@ class MessageType(IntEnum):
     FILE_END = 10
     ERROR = 11
     BYE = 12
+    AUTH_CHALLENGE = 13  # server -> client: nonce, salt, iterations
+    AUTH_RESPONSE = 14   # client -> server: client nonce, HMAC proof
+    ADMIN = 15           # admin -> server: moderation command (kick)
 
 
 class PacketFlag(IntEnum):
@@ -103,6 +120,23 @@ class PacketFlag(IntEnum):
     NONE = 0
     ACK_REQUIRED = 1 << 0   # set by the reliable UDP transport
     RETRANSMISSION = 1 << 1  # set on a resent packet (for statistics only)
+    ENCRYPTED = 1 << 2      # payload is AES-CTR ciphertext + HMAC tag (common/security.py)
+
+
+class Role(str, Enum):
+    """Access level of an account. The server checks it for every request."""
+
+    ADMIN = "admin"    # everything a user can do, plus kicking other users
+    USER = "user"      # chat and send files
+    VIEWER = "viewer"  # read only: receives messages and files, cannot send
+
+    @property
+    def can_send(self) -> bool:
+        return self is not Role.VIEWER
+
+    @property
+    def can_moderate(self) -> bool:
+        return self is Role.ADMIN
 
 
 class ErrorCode(str, Enum):
@@ -119,6 +153,9 @@ class ErrorCode(str, Enum):
     SERVER_FULL = "SERVER_FULL"
     FILE_REJECTED = "FILE_REJECTED"
     INTERNAL_ERROR = "INTERNAL_ERROR"
+    AUTH_FAILED = "AUTH_FAILED"              # wrong username or password
+    ACCOUNT_LOCKED = "ACCOUNT_LOCKED"        # too many wrong passwords, try again later
+    PERMISSION_DENIED = "PERMISSION_DENIED"  # the account's role does not allow this request
 
 
 class ClientErrorCode(str, Enum):
@@ -189,6 +226,7 @@ class FileFailReason(str, Enum):
     SEND_ERROR = "send_error"              # the transport failed while sending
     CANCELLED = "cancelled"                # the user cancelled the transfer
     RECIPIENT_LEFT = "recipient_left"      # the server reported that the recipient is gone
+    PERMISSION_DENIED = "permission_denied"  # the account's role may not send files
     # download (FileReceiver)
     FILE_TOO_LARGE = "file_too_large"      # announced size exceeds MAX_FILE_SIZE
     BAD_PACKET = "bad_packet"              # FILE_* packet with missing/invalid fields

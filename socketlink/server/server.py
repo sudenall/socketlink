@@ -2,7 +2,8 @@
 
 OWNER: Yusuf
 USES: common/transport.py (create_listener), common/protocol.py (make_*),
-common/events.py (EventBus), common/config.py (ServerConfig)
+common/events.py (EventBus), common/config.py (ServerConfig),
+common/security.py (login + secure channel), server/accounts.py (AccountStore)
 USED BY: gui/server_gui.py (Tina)
 
 Thread model:
@@ -11,6 +12,10 @@ one ClientHandler/client -> loops on transport.receive(), handles packets
 heartbeat watchdog -> every second: disconnect clients silent > CONNECTION_TIMEOUT
 All threads: daemon=True, name="srv-accept" / "srv-client-<username>" / "srv-watchdog",
 and they all stop when `self._stop_event` is set.
+
+Login (PROTOCOL.md 8.1): HELLO -> AUTH_CHALLENGE -> AUTH_RESPONSE -> WELCOME. From the WELCOME on,
+the handler's transport is a SecureTransport (AES + HMAC) and every request is checked against
+the account's Role.
 
 Shared state: `self._clients` (lower-cased username -> ClientHandler), `self._handlers`
 (every open connection, registered or not) and `self._transfers` (running file transfers)
@@ -35,6 +40,7 @@ from socketlink.common.constants import (
     MAX_FILE_SIZE,
     MAX_SIMULATED_DELAY_MS,
     MAX_SIMULATED_LOSS,
+    NONCE_SIZE,
     SOCKET_TIMEOUT,
     STATS_UPDATE_INTERVAL,
     USERNAME_PATTERN,
@@ -42,6 +48,7 @@ from socketlink.common.constants import (
     DisconnectReason,
     ErrorCode,
     MessageType,
+    Role,
 )
 from socketlink.common.events import Event, EventBus, EventType
 from socketlink.common.exceptions import (
@@ -57,6 +64,8 @@ from socketlink.common.exceptions import (
 from socketlink.common.logger import get_logger
 from socketlink.common.protocol import (
     Packet,
+    hex_field,
+    make_auth_challenge,
     make_bye,
     make_chat,
     make_error,
@@ -68,8 +77,16 @@ from socketlink.common.protocol import (
     parse_file_chunk,
     transfer_id_client,
 )
+from socketlink.common.security import (
+    LoginThrottle,
+    SecureTransport,
+    SessionKeys,
+    new_nonce,
+    verify_proof,
+)
 from socketlink.common.stats import TransportStats
 from socketlink.common.transport import Address, Transport, TransportListener, create_listener
+from socketlink.server.accounts import AccountStore
 
 log = get_logger(__name__)
 
@@ -115,10 +132,12 @@ class ClientInfo:
     last_seen: float
     packets_sent: int
     packets_received: int
+    role: str = ""  # Role value; "" before the login finished
 
 
 class ClientHandler(threading.Thread):
-    """Serves ONE connected client. First packet must be HELLO (else ERROR NOT_AUTHENTICATED)."""
+    """Serves ONE connected client. It must log in first (HELLO, AUTH_RESPONSE); anything else
+    before that is answered with ERROR NOT_AUTHENTICATED."""
 
     def __init__(self, server: ChatServer, transport: Transport) -> None:
         host, port = transport.peer_address
@@ -126,6 +145,8 @@ class ClientHandler(threading.Thread):
         self.server = server
         self.transport = transport
         self.username: str | None = None
+        self.role: Role | None = None  # set by a successful login
+        self._challenge: tuple[str, bytes] | None = None  # (username, nonce) after HELLO
         self.client_id = 0  # assigned by register(); the upper 16 bits of its transfer ids
         self.connected_at = time.time()
         self.last_seen = self.connected_at
@@ -257,6 +278,7 @@ class ClientHandler(threading.Thread):
         return ClientInfo(
             username=self.username or "",
             address=self.transport.peer_address,
+            role=self.role.value if self.role is not None else "",
             connected_at=self.connected_at,
             last_seen=self.last_seen,
             packets_sent=int(stats["packets_sent"]),
@@ -265,15 +287,21 @@ class ClientHandler(threading.Thread):
 
     # ---- packet handling -------------------------------------------------
     def handle_packet(self, packet: Packet) -> None:
-        """Dispatch on packet.type: HELLO, CHAT, PING, FILE_*, BYE (see PROTOCOL.md 5)."""
+        """Dispatch on packet.type: HELLO, AUTH_RESPONSE, CHAT, PING, FILE_*, ADMIN, BYE
+        (see PROTOCOL.md 5 and 8)."""
         kind = packet.type
         if self.username is None:
-            if kind is MessageType.HELLO:
+            if kind is MessageType.HELLO and self._challenge is None:
                 self._handle_hello(packet)
+            elif kind is MessageType.AUTH_RESPONSE and self._challenge is not None:
+                self._handle_auth_response(packet)
             else:
-                self._reject(ErrorCode.NOT_AUTHENTICATED, "The first packet must be HELLO.")
+                self._reject(ErrorCode.NOT_AUTHENTICATED,
+                             "Log in first: HELLO, then AUTH_RESPONSE.")
         elif kind is MessageType.CHAT:
             self._handle_chat(packet)
+        elif kind is MessageType.ADMIN:
+            self._handle_admin(packet)
         elif kind is MessageType.PING:
             self.send(make_pong())
         elif kind is MessageType.BYE:
@@ -284,16 +312,75 @@ class ClientHandler(threading.Thread):
             log.debug("Ignoring %s from %s", kind.name, self._label)
 
     def _handle_hello(self, packet: Packet) -> None:
+        """Answer with a fresh nonce (ap4.0, PROTOCOL.md 8.1). Unknown users get a decoy salt,
+        so the answer does not reveal which usernames exist."""
         username = packet.json_payload().get("username")
         if not isinstance(username, str):
             raise MalformedPacketError("HELLO needs a text field 'username'.")
+        if _USERNAME_RE.fullmatch(username) is None:
+            self._reject(
+                ErrorCode.INVALID_USERNAME,
+                f"Username must match {USERNAME_PATTERN} (3-16 letters, digits or _).",
+            )
+            return
+        if self._reject_if_locked(username):
+            return
+        nonce = new_nonce()
+        self._challenge = (username, nonce)
+        salt, iterations = self.server.accounts.challenge_params(username)
+        self.send(make_auth_challenge(nonce, salt, iterations))
+
+    def _handle_auth_response(self, packet: Packet) -> None:
+        """Check HMAC(K, R ...); on success switch to the secure channel and register."""
+        assert self._challenge is not None
+        username, nonce = self._challenge
+        payload = packet.json_payload()
+        client_nonce = hex_field(payload, "client_nonce")
+        proof = hex_field(payload, "proof")
+        if len(client_nonce) != NONCE_SIZE:
+            raise MalformedPacketError(f"client_nonce must be {NONCE_SIZE} bytes.")
+        # Checked again here: a connection that got its challenge before the account was locked
+        # could otherwise keep guessing passwords.
+        if self._reject_if_locked(username):
+            return
+        account = self.server.accounts.get(username)
+        if account is None or not verify_proof(account.key, username, nonce, client_nonce, proof):
+            self._login_failed(username)
+            return
+        self.server.throttle.record_success(username)
+        # Everything from here on, the WELCOME included, is encrypted and authenticated.
+        self.transport = SecureTransport(
+            self.transport, SessionKeys(account.key, nonce, client_nonce).channel(is_server=True)
+        )
         try:
-            self.server.register(self, username)
+            self.server.register(self, account.username, account.role)
         except RegistrationError as exc:
             log.info("Rejected %s: %s", self._label, exc)
             self._reject(exc.code, str(exc))
 
+    def _reject_if_locked(self, username: str) -> bool:
+        """ERROR ACCOUNT_LOCKED and close if `username` is locked; True when it was."""
+        locked_for = self.server.throttle.locked_for(username)
+        if locked_for <= 0:
+            return False
+        self._reject(ErrorCode.ACCOUNT_LOCKED,
+                     f"Too many wrong passwords. Try again in {locked_for:.0f} s.")
+        return True
+
+    def _login_failed(self, username: str) -> None:
+        """Same answer for an unknown user and a wrong password; report it on the dashboard."""
+        host, _ = self.transport.peer_address
+        locked = self.server.throttle.record_failure(username)
+        detail = " The account is now locked." if locked else ""
+        log.warning("Failed login for '%s' from %s.%s", username, host, detail)
+        self.server.report_error(ErrorCode.AUTH_FAILED,
+                                 f"Failed login for '{username}' from {host}.{detail}")
+        self._reject(ErrorCode.AUTH_FAILED, "Wrong username or password.")
+
     def _handle_chat(self, packet: Packet) -> None:
+        if not self._allowed(self.role is not None and self.role.can_send,
+                             "Viewers can read messages but cannot send them."):
+            return
         payload = packet.json_payload()
         text, to = payload.get("text"), payload.get("to")
         if not isinstance(text, str) or not text.strip() or len(text) > MAX_CHAT_LENGTH:
@@ -307,6 +394,22 @@ class ClientHandler(threading.Thread):
             self._send_error(ErrorCode.UNKNOWN_USER, f"User '{to}' is not connected.")
         elif to.lower() != (self.username or "").lower():
             self.send(relay)  # the sender sees its own private message too
+
+    def _handle_admin(self, packet: Packet) -> None:
+        """ADMIN {"action": "kick", "target": name}: only an admin may do this (PROTOCOL.md 8.3)."""
+        payload = packet.json_payload()
+        action, target = payload.get("action"), payload.get("target")
+        if action != "kick" or not isinstance(target, str):
+            raise MalformedPacketError("ADMIN needs action 'kick' and a text field 'target'.")
+        if not self._allowed(self.role is not None and self.role.can_moderate,
+                             "Only an admin can remove users."):
+            return
+        if target.lower() == (self.username or "").lower():
+            self._send_error(ErrorCode.PERMISSION_DENIED, "You cannot kick yourself.")
+        elif not self.server.kick(target):
+            self._send_error(ErrorCode.UNKNOWN_USER, f"User '{target}' is not connected.")
+        else:
+            log.info("%s kicked %s", self.username, target)
 
     def _handle_bye(self, packet: Packet) -> None:
         try:
@@ -340,6 +443,9 @@ class ClientHandler(threading.Thread):
     def _relay_file_start(self, packet: Packet) -> None:
         payload = packet.json_payload()
         transfer_id = _require_int(payload, "transfer_id")
+        if not self._allowed(self.role is not None and self.role.can_send,
+                             "Viewers can receive files but cannot send them.", transfer_id):
+            return
         size = _require_int(payload, "size")
         total_chunks = _require_int(payload, "total_chunks")
         checksum = _require_int(payload, "checksum")
@@ -375,10 +481,18 @@ class ClientHandler(threading.Thread):
         host, port = self.transport.peer_address
         return f"{host}:{port}"
 
-    def _send_error(self, code: ErrorCode, message: str) -> None:
+    def _allowed(self, allowed: bool, message: str, transfer_id: int | None = None) -> bool:
+        """Access control: when the role does not allow the request, answer PERMISSION_DENIED
+        (with the transfer_id for a file, so the upload stops) and return False."""
+        if not allowed:
+            log.info("Denied %s: %s", self._label, message)
+            self._send_error(ErrorCode.PERMISSION_DENIED, message, transfer_id)
+        return allowed
+
+    def _send_error(self, code: ErrorCode, message: str, transfer_id: int | None = None) -> None:
         """Best-effort ERROR packet. Never disconnects, so it is safe inside error handling."""
         try:
-            self.transport.send(make_error(code.value, message))
+            self.transport.send(make_error(code.value, message, transfer_id))
         except TransportError as exc:
             log.debug("ERROR %s to %s was not delivered: %s", code.value, self._label, exc)
 
@@ -391,9 +505,16 @@ class ClientHandler(threading.Thread):
 class ChatServer:
     """Public API used by the server GUI. All methods are non-blocking."""
 
-    def __init__(self, event_bus: EventBus, config: ServerConfig | None = None) -> None:
+    def __init__(self, event_bus: EventBus, config: ServerConfig | None = None,
+                 accounts: AccountStore | None = None) -> None:
+        """`accounts=None` reads config.accounts_file when the server starts."""
         self.event_bus = event_bus
         self.config = config or ServerConfig()
+        self._own_accounts = accounts is None
+        self.accounts = accounts if accounts is not None else AccountStore(
+            self.config.accounts_file
+        )
+        self.throttle = LoginThrottle()
         self._clients: dict[str, ClientHandler] = {}
         self._handlers: set[ClientHandler] = set()
         self._clients_lock = threading.Lock()
@@ -418,6 +539,12 @@ class ChatServer:
         if self.is_running:
             log.warning("start() ignored: the server is already running")
             return
+        if self._own_accounts:
+            self.accounts.load()  # ValidationError for a broken file
+            if not len(self.accounts):
+                log.warning("No accounts in %s: nobody can log in. Add one with "
+                            "'python -m socketlink.server.accounts add <name> --role admin'.",
+                            self.config.accounts_file)
         listener = create_listener(self.config.mode, self.event_bus)
         listener.start(self.config.host, self.config.port)  # OSError / NotImplementedError
         host, port = listener.bound_address  # the real port, also when config.port is 0
@@ -499,10 +626,12 @@ class ChatServer:
         handler.start()
 
     # ---- routing (called by ClientHandler) --------------------------------
-    def register(self, handler: ClientHandler, username: str) -> None:
+    def register(self, handler: ClientHandler, username: str, role: Role = Role.USER) -> None:
         """Validate username, add to _clients, publish CLIENT_JOINED, send WELCOME,
         broadcast USER_LIST. Raise RegistrationError (a ValidationError) for invalid or
-        duplicate names or a full server; it carries the ErrorCode for the client."""
+        duplicate names or a full server; it carries the ErrorCode for the client.
+
+        Called after a successful login; `role` is the account's role."""
         if _USERNAME_RE.fullmatch(username) is None:
             raise RegistrationError(
                 ErrorCode.INVALID_USERNAME,
@@ -522,6 +651,7 @@ class ChatServer:
                         ErrorCode.USERNAME_TAKEN, f"Username '{username}' is already in use."
                     )
                 handler.username = username
+                handler.role = role
                 self._clients[key] = handler
                 handler.ready = True  # private messages and broadcasts reach it from now on
                 client_id = self._next_client_id
@@ -531,15 +661,19 @@ class ChatServer:
                 self._next_client_id = client_id % _MAX_CLIENT_ID + 1
                 handler.client_id = client_id
                 users = self._user_names_locked()
+                roles = self._user_roles_locked()
             handler.name = f"srv-client-{username}"
-            log.info("%s joined (client_id=%d)", username, client_id)
+            log.info("%s joined as %s (client_id=%d)", username, role.value, client_id)
             # CLIENT_JOINED goes first so that a client that vanishes right away still produces
             # a matching CLIENT_LEFT afterwards.
             self._publish(
                 EventType.CLIENT_JOINED,
-                {"username": username, "address": handler.transport.peer_address},
+                {"username": username, "address": handler.transport.peer_address,
+                 "role": role.value},
             )
-            handler.send(make_welcome(client_id, self.config.server_name, users))
+            handler.send(
+                make_welcome(client_id, self.config.server_name, users, role.value, roles)
+            )
         self._broadcast_user_list()
 
     def unregister(self, handler: ClientHandler, reason: str) -> None:
@@ -633,8 +767,8 @@ class ChatServer:
             handlers = list(self._clients.values())
         return [handler.info() for handler in handlers]
 
-    def kick(self, username: str, reason: str = "kicked_by_admin") -> None:
-        """Send BYE(reason) to `username` and remove it. Unknown users are ignored.
+    def kick(self, username: str, reason: str = "kicked_by_admin") -> bool:
+        """Send BYE(reason) to `username` and remove it. Unknown users are ignored (False).
 
         The work runs in a short-lived thread so a stalled client can never freeze the
         dashboard thread that called this.
@@ -643,7 +777,7 @@ class ChatServer:
             handler = self._clients.get(username.lower())
         if handler is None:
             log.info("kick(%s) ignored: not connected", username)
-            return
+            return False
         try:
             bye = ByeReason(reason)
         except ValueError:
@@ -656,6 +790,7 @@ class ChatServer:
             name=f"srv-kick-{username}",
             daemon=True,
         ).start()
+        return True
 
     def get_stats(self) -> dict[str, int | float]:
         """Sum of all client transports' stats.snapshot(), including clients that left.
@@ -740,11 +875,17 @@ class ChatServer:
         names = [h.username for h in self._clients.values() if h.username is not None]
         return sorted(names, key=str.lower)
 
+    def _user_roles_locked(self) -> dict[str, str]:
+        """Display name -> Role value of the registered clients. Caller holds the lock."""
+        return {h.username: h.role.value for h in self._clients.values()
+                if h.username is not None and h.role is not None}
+
     def _broadcast_user_list(self) -> None:
         """Send the current USER_LIST to everyone (a fresh snapshot, taken just now)."""
         with self._clients_lock:
             users = self._user_names_locked()
+            roles = self._user_roles_locked()
             targets = [h for h in self._clients.values() if h.ready]
-        packet = make_user_list(users)
+        packet = make_user_list(users, roles)
         for handler in targets:
             handler.send(packet)

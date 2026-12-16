@@ -52,6 +52,7 @@ from socketlink.common.constants import (
     DisconnectReason,
     ErrorCode,
     FileFailReason,
+    Role,
     TransportMode,
 )
 from socketlink.common.events import Event, EventBus, EventType
@@ -92,6 +93,8 @@ class ClientApp:
         self._action_errors: queue.Queue[Exception] = queue.Queue()
         self._closing = False
         self._close_after_id: str | None = None
+        self._role: Role | None = None  # the account's role, from the CONNECTED event
+        self._roles: dict[str, str] = {}  # username -> role value, from USER_LIST
 
     def build_ui(self) -> None:
         """Build the panels and connect user actions to the client core."""
@@ -122,13 +125,15 @@ class ClientApp:
         self.host_var = tk.StringVar(master=self.root, value=DEFAULT_HOST)
         self.port_var = tk.StringVar(master=self.root, value=str(DEFAULT_PORT))
         self.username_var = tk.StringVar(master=self.root)
+        self.password_var = tk.StringVar(master=self.root)
         self.mode_var = tk.StringVar(master=self.root, value=TransportMode.TCP.value)
 
         self.config_entries: list[tk.Entry] = []
-        for row, (label, variable) in enumerate((
-            ("Host", self.host_var),
-            ("Port", self.port_var),
-            ("Username", self.username_var),
+        for row, (label, variable, show) in enumerate((
+            ("Host", self.host_var, ""),
+            ("Port", self.port_var, ""),
+            ("Username", self.username_var, ""),
+            ("Password", self.password_var, "\u2022"),  # never shown in clear text
         )):
             tk.Label(
                 self.connection_panel,
@@ -141,6 +146,7 @@ class ClientApp:
             entry = tk.Entry(
                 self.connection_panel,
                 textvariable=variable,
+                show=show,
                 font=theme.FONT_NORMAL,
                 bg=theme.COLOR_PANEL,
                 fg=theme.COLOR_TEXT,
@@ -151,7 +157,7 @@ class ClientApp:
             self.config_entries.append(entry)
 
         mode_panel = tk.Frame(self.connection_panel, bg=theme.COLOR_PANEL)
-        mode_panel.grid(row=3, column=1, sticky="w", pady=theme.PAD_SMALL)
+        mode_panel.grid(row=4, column=1, sticky="w", pady=theme.PAD_SMALL)
         mode_style = ttk.Style(self.root)
         mode_style.configure(
             "SocketLink.TRadiobutton", font=theme.FONT_NORMAL,
@@ -175,7 +181,7 @@ class ClientApp:
             self.mode_buttons[mode] = button
 
         button_panel = tk.Frame(self.connection_panel, bg=theme.COLOR_PANEL)
-        button_panel.grid(row=4, column=1, sticky="w", pady=theme.PAD_SMALL)
+        button_panel.grid(row=5, column=1, sticky="w", pady=theme.PAD_SMALL)
         self.connect_button = tk.Button(
             button_panel, text="Connect", command=self._on_connect,
             font=theme.FONT_NORMAL, bg=theme.COLOR_PANEL, fg=theme.COLOR_TEXT,
@@ -196,8 +202,13 @@ class ClientApp:
             bg=theme.COLOR_PANEL,
             fg=theme.COLOR_DISCONNECTED,
         )
-        self.status_label.grid(row=5, column=0, columnspan=2, sticky="w",
+        self.status_label.grid(row=6, column=0, sticky="w",
                                padx=theme.PAD_SMALL, pady=theme.PAD_SMALL)
+        self.role_label = tk.Label(
+            self.connection_panel, text="", font=theme.FONT_BOLD,
+            bg=theme.COLOR_PANEL, fg=theme.COLOR_ACCENT,
+        )
+        self.role_label.grid(row=6, column=1, sticky="w", padx=theme.PAD_SMALL)
         self.notice_label = tk.Label(
             self.root, text="", anchor="w", font=theme.FONT_NORMAL,
             bg=theme.COLOR_BG, fg=theme.COLOR_TEXT,
@@ -273,6 +284,12 @@ class ClientApp:
             disabledforeground=theme.COLOR_MUTED,
         )
         self.send_file_button.grid(row=2, column=1, sticky="e", padx=theme.PAD_SMALL)
+        self.kick_button = tk.Button(
+            self.chat_panel, text="Kick user", command=self._on_kick,
+            font=theme.FONT_NORMAL, bg=theme.COLOR_PANEL, fg=theme.COLOR_TEXT,
+            disabledforeground=theme.COLOR_MUTED,
+        )
+        self.kick_button.grid(row=2, column=0, sticky="e", padx=theme.PAD_SMALL)
         self.user_list.bind("<<ListboxSelect>>", lambda _event: self._refresh_controls())
         self._build_udp_panel()
         self._build_monitor_panels()
@@ -327,6 +344,19 @@ class ClientApp:
         self._send_thread.start()
         self._refresh_controls()
         return "break"
+
+    def _on_kick(self) -> None:
+        """Admin only: ask the server to remove the selected user (the server checks the role)."""
+        if self._closing or self.demo is not None or self.kick_button["state"] == tk.DISABLED:
+            return
+        selection = self.user_list.curselection()
+        if not selection or not selection[0]:
+            return
+        target = self.user_list.get(selection[0])
+        threading.Thread(
+            target=self._run_client_action, args=(lambda: self.client.kick_user(target),),
+            name="gui-client-kick", daemon=True,
+        ).start()
 
     def _run_client_action(self, action: Callable[[], None]) -> None:
         """Workers never touch Tk; local exceptions return through a private queue."""
@@ -486,14 +516,24 @@ class ClientApp:
                                              ConnectionState.CONNECTING, ConnectionState.CONNECTED,
                                              ConnectionState.RECONNECTING,
                                          ) else tk.DISABLED)
-        self.send_button.configure(state=tk.NORMAL if real and connected
+        # Access control in the GUI only hides what the server would refuse anyway.
+        can_send = self._role is None or self._role.can_send
+        self.send_button.configure(state=tk.NORMAL if real and connected and can_send
                                    and not sending and not stopping else tk.DISABLED)
-        self.message_entry.configure(state=tk.NORMAL if real and connected
+        self.message_entry.configure(state=tk.NORMAL if real and connected and can_send
                                      and not stopping else tk.DISABLED)
         selection = self.user_list.curselection()
-        self.send_file_button.configure(state=tk.NORMAL if real and connected
+        self.send_file_button.configure(state=tk.NORMAL if real and connected and can_send
                                         and not stopping and not preparing_file
                                         and selection and selection[0] > 0 else tk.DISABLED)
+        own_name = self.username_var.get().strip().lower()
+        selected = self.user_list.get(selection[0]) if selection and selection[0] else ""
+        if self._role is not None and self._role.can_moderate:
+            self.kick_button.grid()
+        else:
+            self.kick_button.grid_remove()
+        self.kick_button.configure(state=tk.NORMAL if real and connected and selected
+                                   and selected.lower() != own_name else tk.DISABLED)
         for entry in self.config_entries:
             entry.configure(state=tk.NORMAL if real and idle else tk.DISABLED)
         for button in self.mode_buttons.values():
@@ -511,7 +551,8 @@ class ClientApp:
             ("retransmissions", "Retransmissions"),
             ("packets_dropped_simulated", "Simulated drops"),
             ("duplicates_received", "Duplicates received"),
-            ("checksum_errors", "Checksum errors"), ("avg_rtt_ms", "Average RTT (ms)"),
+            ("checksum_errors", "Checksum errors"),
+            ("security_errors", "HMAC / replay errors"), ("avg_rtt_ms", "Average RTT (ms)"),
         )
         for index, (key, title) in enumerate(rows):
             row, group = divmod(index, 3)
@@ -617,6 +658,9 @@ class ClientApp:
             ErrorCode.SERVER_FULL: "The server is full",
             ErrorCode.FILE_REJECTED: "The file was rejected",
             ErrorCode.INTERNAL_ERROR: "An unexpected server error occurred",
+            ErrorCode.AUTH_FAILED: "Wrong username or password",
+            ErrorCode.ACCOUNT_LOCKED: "Too many wrong passwords: try again in a minute",
+            ErrorCode.PERMISSION_DENIED: "Your role does not allow this action",
         }
         return messages[known]
 
@@ -637,6 +681,7 @@ class ClientApp:
             FileFailReason.WRITE_ERROR: "Could not save the file",
             FileFailReason.CONNECTION_LOST: "Connection lost during file transfer",
             FileFailReason.RECIPIENT_LEFT: "The recipient left during file transfer",
+            FileFailReason.PERMISSION_DENIED: "Your role does not allow sending files",
         }
         return messages.get(getattr(reason, "value", reason), "File transfer failed")
 
@@ -724,6 +769,7 @@ class ClientApp:
             host=self.host_var.get().strip(),
             port=port,
             username=self.username_var.get().strip(),
+            password=self.password_var.get(),
             mode=TransportMode(self.mode_var.get()),
             loss_rate=loss_percent / 100,
             delay_ms=delay_ms,
@@ -794,7 +840,8 @@ class ClientApp:
             return
         if event.type == EventType.PACKET_CORRUPTED:
             description = {"checksum": "Packet integrity check failed",
-                           "malformed": "Received a malformed packet"}.get(
+                           "malformed": "Received a malformed packet",
+                           "integrity": "A packet failed the HMAC / replay check"}.get(
                                data["reason"], "Received an invalid packet")
             self._append_log("ERROR", description, event.timestamp)
             return
@@ -821,8 +868,15 @@ class ClientApp:
             selection = self.user_list.curselection()
             selected = self.user_list.get(selection[0]) if selection and selection[0] else None
             users = ["Everyone", *event.data["users"]]
+            self._roles = dict(event.data.get("roles") or {})
             self.user_list.delete(0, tk.END)
             self.user_list.insert(tk.END, *users)
+            role_colors = {Role.ADMIN.value: theme.COLOR_ACCENT,
+                           Role.VIEWER.value: theme.COLOR_MUTED}
+            for index, name in enumerate(users[1:], start=1):
+                color = role_colors.get(self._roles.get(name, ""))
+                if color is not None:
+                    self.user_list.itemconfigure(index, foreground=color)
             kept = users[1:].index(selected) + 1 if selected in users[1:] else 0
             self.user_list.selection_set(kept)
             return
@@ -831,6 +885,11 @@ class ClientApp:
         elif event.type == EventType.CONNECTED:
             state = ConnectionState.CONNECTED
             self.notice_label.configure(text="")
+            try:
+                self._role = Role(data.get("role", Role.USER.value))
+            except ValueError:
+                self._role = Role.VIEWER
+            self.role_label.configure(text=f"Role: {self._role.value}")
         elif event.type == EventType.DISCONNECTED:
             state = ConnectionState.DISCONNECTED
             message = self._disconnect_message(data["reason"])
@@ -839,6 +898,9 @@ class ClientApp:
                 if detail:
                     message += f": {detail}"
             self._show_notice(message, "WARNING", event)
+            self._role = None
+            self._roles = {}
+            self.role_label.configure(text="")
             self.user_list.delete(0, tk.END)
             self.user_list.insert(tk.END, "Everyone")
             self.user_list.selection_set(0)
